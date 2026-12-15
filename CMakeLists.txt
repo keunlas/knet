@@ -1,15 +1,32 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 4.0)
 
-project(knet)
+project(knet VERSION 0.1.0 LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+include(GNUInstallDirs) # for install
+include(CMakePackageConfigHelpers) # for install
 
-add_library(knet_interface INTERFACE)
-target_include_directories(knet_interface INTERFACE ${PROJECT_SOURCE_DIR}/include)
-add_library(knet::knet ALIAS knet_interface)
+# Project Target
+add_library(knet INTERFACE)
+target_compile_features(knet INTERFACE cxx_std_23)
+target_include_directories(knet INTERFACE
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
 
+# Build tests
+option(${PROJECT_NAME}_BUILD_TESTING "Build tests" OFF)
 
+if(${PROJECT_NAME}_BUILD_TESTING)
+  enable_testing()
+  add_subdirectory(test)
+endif()
 
+# Build examples
+option(${PROJECT_NAME}_BUILD_EXAMPLES "Build examples" OFF)
 
+if(${PROJECT_NAME}_BUILD_EXAMPLES)
+  add_subdirectory(example)
+endif()
+
+# Install Config
+include(knet-install.cmake)
