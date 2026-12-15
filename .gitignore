@@ -1,1 +1,40 @@
-build
+*
+!*/
+
+/build/
+/out/
+/bin/
+/lib/
+
+!.gitignore
+!.gitkeep
+!.clang-format
+
+!README.md
+
+!LICENSE
+
+# !Doxyfile
+
+!CMakeLists.txt
+
+# !/.github/**/*.yml
+
+!/cmake/**/*.cmake
+!/cmake/**/*.cmake.*
+
+# !/deps/**/*
+# !/docs/**/*
+# /docs/html/
+
+!/test/**/*.h
+!/test/**/*.hpp
+!/test/**/*.c
+!/test/**/*.cc
+!/test/**/*.cpp
+
+!/example/**/*.h
+!/example/**/*.hpp
+!/example/**/*.c
+!/example/**/*.cc
+!/example/**/*.cpp
