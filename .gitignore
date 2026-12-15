@@ -27,6 +27,12 @@
 # !/docs/**/*
 # /docs/html/
 
+!/include/**/*.h
+!/include/**/*.hpp
+!/include/**/*.c
+!/include/**/*.cc
+!/include/**/*.cpp
+
 !/test/**/*.h
 !/test/**/*.hpp
 !/test/**/*.c
