@@ -44,7 +44,7 @@ class endpoint {
       auto ec = std::make_error_code(std::errc::invalid_argument);
       throw std::system_error(ec, "socklen too large");
     }
-    std::memcpy(ss_, sa, sa_len);
+    std::memcpy(&ss_, sa, sa_len);
     ss_len_ = sa_len;
   }
 
@@ -106,7 +106,7 @@ class endpoint {
 
       // Linux abstract namespace
       if (sun->sun_path[0] == '\0') {
-        auto len = std::min(max_path_len, std::strlen(sun->sun_path + 1));
+        auto len = std::min(max_path_len - 1, std::strlen(sun->sun_path + 1));
         return std::format("@{}", std::string(sun->sun_path + 1, len));
       }
 
