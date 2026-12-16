@@ -15,7 +15,6 @@
     },
     {
       "name": "debug",
-      "displayName": "Debug Configure",
       "description": "Debug build with tests and examples enabled.",
       "inherits": "base",
       "cacheVariables": {
@@ -39,7 +38,6 @@
     },
     {
       "name": "release",
-      "displayName": "Release Configure",
       "description": "Optimized release build with tests and examples disabled.",
       "inherits": "base",
       "cacheVariables": {

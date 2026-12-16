@@ -18,7 +18,6 @@
 
 !CMakeLists.txt
 !/CMakePresets.json
-/CMakeUserPresets.json
 
 # !/.github/**/*.yml
 
