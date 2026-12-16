@@ -29,6 +29,17 @@ namespace knet {
 class endpoint {
  public:
   /**
+   * @brief Construct an endpoint by copying a `sockaddr_storage`.
+   *
+   * Copies the supplied storage as-is. The stored address length is left at
+   * `sizeof(ss)`, so `socklen()` reports `sizeof(ss)` unless the endpoint was
+   * created through the pointer-and-length constructor.
+   *
+   * @param ss Socket address storage to copy.
+   */
+  endpoint(const struct sockaddr_storage& ss) : ss_(ss), ss_len_(sizeof(ss)) {}
+
+  /**
    * @brief Construct an endpoint by copying a raw socket address.
    *
    * @tparam T Type of the source socket address (e.g., `sockaddr`,
@@ -40,10 +51,16 @@ class endpoint {
    */
   template <typename T>
   endpoint(T* sa, const socklen_t sa_len) {
+    if (!sa) {
+      auto ec = std::make_error_code(std::errc::invalid_argument);
+      throw std::system_error(ec, "sockaddr is null");
+    }
+
     if (sa_len > sizeof(ss_)) {
       auto ec = std::make_error_code(std::errc::invalid_argument);
       throw std::system_error(ec, "socklen too large");
     }
+
     std::memcpy(&ss_, sa, sa_len);
     ss_len_ = sa_len;
   }
@@ -80,6 +97,17 @@ class endpoint {
    */
   inline socklen_t socklen() const noexcept { return ss_len_; }
 
+  /**
+   * @brief Format the endpoint as a human-readable string.
+   *
+   * Formats IPv4 endpoints as `host:port`, IPv6 endpoints as `[host]:port`,
+   * and Unix domain endpoints as `@name` for the Linux abstract namespace or
+   * as the filesystem path. An empty Unix path becomes `<unnamed>`.
+   * Unsupported address families become `<unknown family=...>`, and failures
+   * from `getnameinfo()` are returned as `<error message>`.
+   *
+   * @return String representation of the endpoint.
+   */
   inline std::string to_string() const {
     // AF_INET or AF_INET6
     if (family() == AF_INET || family() == AF_INET6) {
@@ -131,20 +159,35 @@ class endpoint {
 }  // namespace knet
 
 /**
- * @brief Specified template for `std::format("{}", endpoint_obj)`
+ * @brief `std::formatter` specialization for `knet::endpoint`.
  *
+ * Enables formatting endpoints with `std::format()`, delegating to
+ * `endpoint::to_string()`.
  */
 template <>
 struct std::formatter<knet::endpoint> : std::formatter<std::string> {
-  template <class Ctx>
-  auto format(const knet::endpoint& ep, Ctx& ctx) const {
+  /**
+   * @brief Format an endpoint into the given format context.
+   *
+   * @tparam C Format context type.
+   * @param ep Endpoint to format.
+   * @param ctx Format context to write the formatted endpoint into.
+   * @return Iterator past the end of the output written to `ctx`.
+   */
+  template <typename C>
+  auto format(const knet::endpoint& ep, C& ctx) const {
     return std::formatter<std::string>::format(ep.to_string(), ctx);
   }
 };
 
 /**
- * @brief Overload the output stream operator
+ * @brief Output stream insertion operator for `knet::endpoint`.
  *
+ * Writes `endpoint::to_string()` to the stream.
+ *
+ * @param os Output stream to write to.
+ * @param ep Endpoint to write.
+ * @return Reference to `os`.
  */
 inline std::ostream& operator<<(std::ostream& os, const knet::endpoint& ep) {
   return os << ep.to_string();
