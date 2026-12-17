@@ -300,7 +300,8 @@ class socket {
   /**
    * @brief Send all `len` bytes from `buf`.
    *
-   * Repeatedly calls `send()` until all bytes have been sent or a call fails.
+   * Repeatedly calls `send()` until all bytes have been sent. Transient
+   * `EAGAIN` and `EINTR` errors are retried; any other error is returned.
    *
    * @param buf Data to send.
    * @param len Number of bytes to send.
@@ -308,18 +309,19 @@ class socket {
    * @param sended_len Optional output receiving the number of bytes sent
    *        before the failed `send()` call; ignored when `nullptr`. It is
    *        written only on failure and left unchanged on success.
-   * @return Total number of bytes sent on success, or the error reported by
-   *         the failed `send()` call.
+   * @return Total number of bytes sent on success, or the non-transient error
+   *         reported by the failed `send()` call.
    */
   inline std::expected<ssize_t, std::error_code> send_all(
       const void* buf, size_t len, int msg_flags = 0,
       size_t* sended_len = nullptr) {
+    const auto* data = static_cast<const char*>(buf);
     size_t sended_size = 0;
     while (sended_size < len) {
-      auto res = this->send(buf + sended_size, len - sended_size, 0);
+      auto res = this->send(data + sended_size, len - sended_size, 0);
       if (res.has_value()) {
         sended_size += res.value();
-      } else if (res.error() != std::errc::resource_unavailable_try_again ||
+      } else if (res.error() != std::errc::resource_unavailable_try_again &&
                  res.error() != std::errc::interrupted) {
         if (sended_len) *sended_len = sended_size;
         return std::unexpected(res.error());
