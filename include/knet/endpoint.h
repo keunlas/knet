@@ -126,18 +126,21 @@ class endpoint {
       }
 
       auto sun = reinterpret_cast<const struct sockaddr_un*>(&ss_);
-      constexpr auto max_path_len = sizeof(sun->sun_path);
+      constexpr auto sun_path_size = sizeof(sun->sun_path);
+      constexpr auto sun_path_offset = offsetof(struct sockaddr_un, sun_path);
+      const auto path_len = std::min(sun_path_size, ss_len_ - sun_path_offset);
+      const auto* path_begin = sun->sun_path;
 
       // Linux abstract namespace
-      if (sun->sun_path[0] == '\0') {
-        auto len = std::min(max_path_len - 1, std::strlen(sun->sun_path + 1));
-        return std::format("@{}", std::string(sun->sun_path + 1, len));
+      if (path_begin[0] == '\0') {
+        const auto* begin = path_begin + 1;
+        const auto* end = std::find(begin, path_begin + path_len, '\0');
+        return std::format("@{}", std::string(begin, end - begin));
       }
 
-      // sun_path may not end with '\0' when unix sock file
-      // pathname's length too long.
-      auto len = std::min(max_path_len, std::strlen(sun->sun_path + 1));
-      return std::string(sun->sun_path, len);
+      // sun_path may not end with '\0' when the pathname fills the array.
+      const auto* path_end = std::find(path_begin, path_begin + path_len, '\0');
+      return std::string(path_begin, path_end - path_begin);
     }
 
     // Fallback
