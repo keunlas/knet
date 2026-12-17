@@ -105,6 +105,22 @@ void test_unix_abstract_endpoint() {
   assert(ep.to_string() == "@knet-endpoint-test");
 }
 
+void test_unix_abstract_endpoint_respects_declared_length() {
+  constexpr std::string_view name = "abc";
+  sockaddr_un sa{};
+  sa.sun_family = AF_UNIX;
+  sa.sun_path[0] = '\0';
+  std::memcpy(sa.sun_path + 1, name.data(), name.size());
+  std::memcpy(sa.sun_path + 1 + name.size(), "ignored", 7);
+
+  const auto len =
+      static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+  knet::endpoint ep(&sa, len);
+
+  assert(ep.family() == AF_UNIX);
+  assert(ep.to_string() == "@abc");
+}
+
 void test_unix_unnamed_endpoint() {
   sockaddr_un sa{};
   sa.sun_family = AF_UNIX;
@@ -114,6 +130,13 @@ void test_unix_unnamed_endpoint() {
 
   assert(ep.family() == AF_UNIX);
   assert(ep.to_string() == "<unnamed>");
+
+  const auto short_len = static_cast<socklen_t>(len - 1);
+  assert(short_len < len);
+  knet::endpoint truncated(&sa, short_len);
+
+  assert(truncated.family() == AF_UNIX);
+  assert(truncated.to_string() == "<unnamed>");
 }
 
 void test_unix_pathname_endpoint() {
@@ -133,6 +156,22 @@ void test_unix_pathname_endpoint() {
   const auto* stored = reinterpret_cast<const sockaddr_un*>(ep.addr());
   assert(stored != nullptr);
   assert(std::string_view(stored->sun_path) == path);
+}
+
+void test_unix_pathname_respects_declared_length() {
+  constexpr std::string_view prefix = "/tmp/knet";
+  constexpr std::string_view path = "/tmp/knet/ignored";
+  sockaddr_un sa{};
+  sa.sun_family = AF_UNIX;
+  std::memcpy(sa.sun_path, path.data(), path.size());
+
+  const auto len =
+      static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + prefix.size());
+  knet::endpoint ep(&sa, len);
+
+  assert(ep.family() == AF_UNIX);
+  assert(ep.socklen() == len);
+  assert(ep.to_string() == prefix);
 }
 
 void test_unix_pathname_without_terminator() {
@@ -243,8 +282,10 @@ int main() {
   test_ipv6_endpoint();
   test_mutable_and_const_addr();
   test_unix_abstract_endpoint();
+  test_unix_abstract_endpoint_respects_declared_length();
   test_unix_unnamed_endpoint();
   test_unix_pathname_endpoint();
+  test_unix_pathname_respects_declared_length();
   test_unix_pathname_without_terminator();
   test_unknown_address_family();
   test_format_and_stream_output();
