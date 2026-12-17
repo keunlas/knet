@@ -24,14 +24,33 @@ namespace knet {
 class endpoint {
  public:
   /**
+   * @brief Construct a zero-initialized endpoint.
+   *
+   * The address storage is zero-initialized, so `family()` reports
+   * `AF_UNSPEC`, and `socklen()` reports `sizeof(sockaddr_storage)`.
+   */
+  endpoint() = default;
+
+  /**
    * @brief Construct an endpoint by copying a `sockaddr_storage`.
    *
    * Copies the supplied storage as-is and sets the stored address length to
-   * `sizeof(ss)`, so `socklen()` reports `sizeof(sockaddr_storage)`.
+   * `ss_len`, so `socklen()` reports `ss_len`.
    *
    * @param ss Socket address storage to copy.
+   * @param ss_len Length of the socket address stored in `ss`, in bytes.
+   *        Defaults to `sizeof(sockaddr_storage)`; pass a smaller value when
+   *        the address occupies only part of the storage (e.g., a shorter
+   *        `sockaddr_un`).
    */
-  endpoint(const struct sockaddr_storage& ss) : ss_(ss), ss_len_(sizeof(ss)) {}
+  endpoint(const struct sockaddr_storage& ss,
+           const socklen_t ss_len = sizeof(struct sockaddr_storage))
+      : ss_(ss), ss_len_(ss_len) {
+    if (ss_len_ > sizeof(ss_)) {
+      auto ec = std::make_error_code(std::errc::invalid_argument);
+      throw std::system_error(ec, "socklen too large");
+    }
+  }
 
   /**
    * @brief Construct an endpoint by copying a raw socket address.
@@ -88,9 +107,10 @@ class endpoint {
   /**
    * @brief Get the socket address length in bytes.
    *
-   * @return The stored address length: `sizeof(sockaddr_storage)` for the
-   *         `sockaddr_storage` constructor, or `sa_len` for the
-   *         pointer-and-length constructor.
+   * @return The stored address length: `ss_len` for the `sockaddr_storage`
+   *         constructor (defaulting to `sizeof(sockaddr_storage)`), `sa_len`
+   *         for the pointer-and-length constructor, or
+   *         `sizeof(sockaddr_storage)` for a default-constructed endpoint.
    */
   inline socklen_t socklen() const noexcept { return ss_len_; }
 
@@ -154,8 +174,9 @@ class endpoint {
   /// Underlying socket address storage.
   struct sockaddr_storage ss_{};
 
-  /// Length of the socket address stored in `ss_`, in bytes.
-  socklen_t ss_len_{};
+  /// Length of the socket address stored in `ss_`, in bytes. Defaults to
+  /// `sizeof(sockaddr_storage)`.
+  socklen_t ss_len_{sizeof(struct sockaddr_storage)};
 };
 
 }  // namespace knet
