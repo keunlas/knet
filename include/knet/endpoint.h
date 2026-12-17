@@ -26,9 +26,8 @@ class endpoint {
   /**
    * @brief Construct an endpoint by copying a `sockaddr_storage`.
    *
-   * Copies the supplied storage as-is. The stored address length is left at
-   * `sizeof(ss)`, so `socklen()` reports `sizeof(ss)` unless the endpoint was
-   * created through the pointer-and-length constructor.
+   * Copies the supplied storage as-is and sets the stored address length to
+   * `sizeof(ss)`, so `socklen()` reports `sizeof(sockaddr_storage)`.
    *
    * @param ss Socket address storage to copy.
    */
@@ -89,18 +88,22 @@ class endpoint {
   /**
    * @brief Get the socket address length in bytes.
    *
-   * @return Length passed when the endpoint was constructed.
+   * @return The stored address length: `sizeof(sockaddr_storage)` for the
+   *         `sockaddr_storage` constructor, or `sa_len` for the
+   *         pointer-and-length constructor.
    */
   inline socklen_t socklen() const noexcept { return ss_len_; }
 
   /**
    * @brief Format the endpoint as a human-readable string.
    *
-   * Formats IPv4 endpoints as `host:port`, IPv6 endpoints as `[host]:port`,
-   * and Unix domain endpoints as `@name` for the Linux abstract namespace or
-   * as the filesystem path. An empty Unix path becomes `<unnamed>`.
-   * Unsupported address families become `<unknown family=...>`, and failures
-   * from `getnameinfo()` are returned as `<error message>`.
+   * Formats IPv4 endpoints as numeric `host:port` and IPv6 endpoints as
+   * `[host]:port` (using `NI_NUMERICHOST | NI_NUMERICSERV`). Unix domain
+   * endpoints are formatted as `@name` for the Linux abstract namespace or as
+   * the filesystem path. A Unix endpoint whose address length does not extend
+   * into `sun_path` becomes `<unnamed>`. Unsupported address families become
+   * `<unknown family=...>`, and failures from `getnameinfo()` become
+   * `<error message>`.
    *
    * @return String representation of the endpoint.
    */

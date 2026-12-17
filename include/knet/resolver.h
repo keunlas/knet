@@ -18,12 +18,14 @@ class resolver {
   /**
    * @brief Resolve a remote host and port into endpoints for `connect()`.
    *
-   * Builds hints without `AI_PASSIVE`. Passing a default-constructed
-   * `std::string_view{}` as `host` makes `getaddrinfo()` receive a null
-   * node and produce loopback addresses.
+   * Builds hints with `AI_NUMERICSERV` and without `AI_PASSIVE`. Passing a
+   * default-constructed `std::string_view{}` as `host` makes `getaddrinfo()`
+   * receive a null node and produce loopback addresses.
    *
-   * @param host Host name or numeric address string.
-   * @param port Numeric port string (or service name if allowed).
+   * @param host Host name or numeric address string, or a default-constructed
+   *        `std::string_view{}` for loopback addresses.
+   * @param port Numeric port string; service names are rejected because
+   *        `AI_NUMERICSERV` is set.
    * @param family Address family: `AF_INET`, `AF_INET6`, or `AF_UNSPEC`.
    * @param socktype Socket type, defaults to `SOCK_STREAM`.
    * @return Resolved endpoints on success, or the `getaddrinfo()` error code.
@@ -41,12 +43,15 @@ class resolver {
   /**
    * @brief Resolve a local address and port into endpoints for `bind()`.
    *
-   * Builds hints with `AI_PASSIVE`. Passing a default-constructed
-   * `std::string_view{}` as `local_host` makes `getaddrinfo()` receive a null
-   * node, producing wildcard addresses (`0.0.0.0` for IPv4, `::` for IPv6).
+   * Builds hints with `AI_PASSIVE | AI_NUMERICSERV`. Passing a
+   * default-constructed `std::string_view{}` as `local_host` makes
+   * `getaddrinfo()` receive a null node, producing wildcard addresses
+   * (`0.0.0.0` for IPv4, `::` for IPv6).
    *
-   * @param local_host Local address string, or `{}` for the wildcard address.
-   * @param port Numeric port string (or service name if allowed).
+   * @param local_host Local address string, or a default-constructed
+   *        `std::string_view{}` for the wildcard address.
+   * @param port Numeric port string; service names are rejected because
+   *        `AI_NUMERICSERV` is set.
    * @param family Address family: `AF_INET`, `AF_INET6`, or `AF_UNSPEC`.
    * @param socktype Socket type, defaults to `SOCK_STREAM`.
    * @return Resolved endpoints on success, or the `getaddrinfo()` error code.
@@ -67,12 +72,15 @@ class resolver {
    *
    * Uses `getaddrinfo()` with the supplied hints.
    *
-   * @param name Host name or numeric address string.
-   * @param service Service name or numeric port string.
+   * @param name Host name or numeric address string; a default-constructed
+   *        `std::string_view{}` is passed to `getaddrinfo()` as a null node.
+   * @param service Service name or numeric port string; a default-constructed
+   *        `std::string_view{}` is passed to `getaddrinfo()` as a null service.
+   *        The public helpers set `AI_NUMERICSERV`, so service names are
+   *        rejected there.
    * @param hints Address resolution hints passed to `getaddrinfo()`.
    * @return Resolved endpoints on success, or the `getaddrinfo()` error code
    *         on failure.
-   *
    */
   inline static std::expected<std::vector<endpoint>, std::error_code>
   resolve_base(std::string_view name, std::string_view service,
