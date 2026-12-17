@@ -2,6 +2,7 @@
 #define KNET_RESOLVER_H_
 
 #include <expected>
+#include <string>
 #include <vector>
 
 #include "knet/details/gai_error.h"
@@ -76,8 +77,22 @@ class resolver {
   inline static std::expected<std::vector<endpoint>, std::error_code>
   resolve_base(std::string_view name, std::string_view service,
                const struct addrinfo& hints) {
+    std::string name_buf;
+    const char* name_ptr = nullptr;
+    if (name.data() != nullptr) {
+      name_buf.assign(name);
+      name_ptr = name_buf.c_str();
+    }
+
+    std::string service_buf;
+    const char* service_ptr = nullptr;
+    if (service.data() != nullptr) {
+      service_buf.assign(service);
+      service_ptr = service_buf.c_str();
+    }
+
     struct addrinfo* result{nullptr};
-    int rc = getaddrinfo(name.data(), service.data(), &hints, &result);
+    int rc = getaddrinfo(name_ptr, service_ptr, &hints, &result);
     if (rc != 0) {
       return std::unexpected(knet::gai::error_code(rc));
     }
