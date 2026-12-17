@@ -13,11 +13,6 @@
 
 #include "knet/details/gai_error.h"
 
-/**
- * @brief endpoint
- *
- */
-
 namespace knet {
 
 /**
@@ -47,7 +42,8 @@ class endpoint {
    * @param sa Pointer to the source socket address.
    * @param sa_len Size of the source socket address in bytes.
    * @throws std::system_error if `sa_len` is larger than
-   *         `sizeof(sockaddr_storage)`, with `std::errc::invalid_argument`.
+   *         `sizeof(sockaddr_storage)` or `sa` is null,
+   *         with `std::errc::invalid_argument`.
    */
   template <typename T>
   endpoint(T* sa, const socklen_t sa_len) {
