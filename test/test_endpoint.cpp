@@ -26,10 +26,12 @@ namespace {
 static_assert(
     std::is_same_v<decltype(std::declval<const knet::endpoint&>().addr()),
                    const sockaddr*>);
-static_assert(
-    std::is_same_v<decltype(std::declval<knet::endpoint&>().addr()), sockaddr*>);
+static_assert(std::is_same_v<decltype(std::declval<knet::endpoint&>().addr()),
+                             sockaddr*>);
 static_assert(noexcept(std::declval<const knet::endpoint&>().family()));
 static_assert(noexcept(std::declval<const knet::endpoint&>().socklen()));
+static_assert(std::is_copy_constructible_v<knet::endpoint>);
+static_assert(std::is_copy_assignable_v<knet::endpoint>);
 
 sockaddr_in make_ipv4(std::string_view address, std::uint16_t port) {
   sockaddr_in sa{};
@@ -107,8 +109,7 @@ void test_unix_unnamed_endpoint() {
   sockaddr_un sa{};
   sa.sun_family = AF_UNIX;
 
-  const auto len =
-      static_cast<socklen_t>(offsetof(sockaddr_un, sun_path));
+  const auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path));
   knet::endpoint ep(&sa, len);
 
   assert(ep.family() == AF_UNIX);
@@ -121,16 +122,31 @@ void test_unix_pathname_endpoint() {
   sa.sun_family = AF_UNIX;
   std::memcpy(sa.sun_path, path.data(), path.size() + 1);
 
-  const auto len = static_cast<socklen_t>(
-      offsetof(sockaddr_un, sun_path) + path.size() + 1);
+  const auto len =
+      static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
   assert(len <= sizeof(sa));
   knet::endpoint ep(&sa, len);
 
   assert(ep.family() == AF_UNIX);
   assert(ep.socklen() == len);
+  assert(ep.to_string() == path);
   const auto* stored = reinterpret_cast<const sockaddr_un*>(ep.addr());
   assert(stored != nullptr);
   assert(std::string_view(stored->sun_path) == path);
+}
+
+void test_unix_pathname_without_terminator() {
+  constexpr char fill = 'x';
+  sockaddr_un sa{};
+  sa.sun_family = AF_UNIX;
+  std::memset(sa.sun_path, fill, sizeof(sa.sun_path));
+
+  const auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+                                          sizeof(sa.sun_path));
+  knet::endpoint ep(&sa, len);
+
+  assert(ep.family() == AF_UNIX);
+  assert(ep.to_string() == std::string(sizeof(sa.sun_path), fill));
 }
 
 void test_unknown_address_family() {
@@ -148,10 +164,28 @@ void test_format_and_stream_output() {
 
   assert(std::format("{}", ep) == "198.51.100.7:1234");
   assert(std::format("remote={}", ep) == "remote=198.51.100.7:1234");
+  assert(std::format("{:>20}", ep) ==
+         std::format("{:>20}", "198.51.100.7:1234"));
 
   std::ostringstream os;
   os << ep;
   assert(os.str() == "198.51.100.7:1234");
+}
+
+void test_storage_copy_constructor() {
+  const auto sa = make_ipv4("203.0.113.5", 4321);
+  sockaddr_storage storage{};
+  std::memcpy(&storage, &sa, sizeof(sa));
+
+  knet::endpoint ep(storage);
+  storage = {};
+
+  assert(ep.family() == AF_INET);
+  assert(ep.socklen() == sizeof(storage));
+  const auto* stored = reinterpret_cast<const sockaddr_in*>(ep.addr());
+  assert(stored != nullptr);
+  assert(stored->sin_port == htons(4321));
+  assert(stored->sin_addr.s_addr == sa.sin_addr.s_addr);
 }
 
 void test_maximum_storage_length() {
@@ -162,6 +196,18 @@ void test_maximum_storage_length() {
 
   assert(ep.family() == AF_INET);
   assert(ep.socklen() == sizeof(storage));
+}
+
+void test_null_address_pointer() {
+  bool threw = false;
+  try {
+    knet::endpoint ep(static_cast<const sockaddr*>(nullptr), sizeof(sockaddr));
+    (void)ep;
+  } catch (const std::system_error& error) {
+    threw = true;
+    assert(error.code() == std::make_error_code(std::errc::invalid_argument));
+  }
+  assert(threw);
 }
 
 void test_oversized_address_length() {
@@ -175,10 +221,19 @@ void test_oversized_address_length() {
     (void)ep;
   } catch (const std::system_error& error) {
     threw = true;
-    assert(error.code() ==
-           std::make_error_code(std::errc::invalid_argument));
+    assert(error.code() == std::make_error_code(std::errc::invalid_argument));
   }
   assert(threw);
+}
+
+void test_invalid_ipv4_length_formats_getnameinfo_error() {
+  auto sa = make_ipv4("127.0.0.1", 8080);
+  knet::endpoint ep(&sa, sizeof(sa_family_t));
+
+  const auto text = ep.to_string();
+  assert(text.size() >= 2);
+  assert(text.front() == '<');
+  assert(text.back() == '>');
 }
 
 }  // namespace
@@ -190,9 +245,13 @@ int main() {
   test_unix_abstract_endpoint();
   test_unix_unnamed_endpoint();
   test_unix_pathname_endpoint();
+  test_unix_pathname_without_terminator();
   test_unknown_address_family();
   test_format_and_stream_output();
+  test_storage_copy_constructor();
   test_maximum_storage_length();
+  test_null_address_pointer();
   test_oversized_address_length();
+  test_invalid_ipv4_length_formats_getnameinfo_error();
   return 0;
 }
