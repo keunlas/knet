@@ -117,7 +117,7 @@ class socket {
    * @return The local endpoint on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  std::expected<knet::endpoint, std::error_code> getsockname() {
+  std::expected<knet::endpoint, std::error_code> local_endpoint() {
     struct sockaddr_storage ss{};
     socklen_t len = sizeof(ss);
     if (::getsockname(sock_fd_, (struct sockaddr*)&ss, &len) < 0) {
@@ -134,7 +134,7 @@ class socket {
    * @return The peer endpoint on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  std::expected<knet::endpoint, std::error_code> getpeername() {
+  std::expected<knet::endpoint, std::error_code> peer_endpoint() {
     struct sockaddr_storage ss{};
     socklen_t len = sizeof(ss);
     if (::getpeername(sock_fd_, (struct sockaddr*)&ss, &len) < 0) {
@@ -144,39 +144,207 @@ class socket {
   }
 
   /**
+   * @brief Retrieve and clear the pending socket error status.
+   *
+   * Wraps `::getsockopt()` with `SO_ERROR` on `SOL_SOCKET`. Reading
+   * `SO_ERROR` clears the pending error. An error from the `::getsockopt()`
+   * call itself is reported the same way as a pending socket error.
+   *
+   * @return Empty error code if there is no pending error, otherwise the
+   *         current `errno` or the pending socket error as a
+   *         `std::error_code`.
+   */
+  std::error_code error() {
+    int err;
+    socklen_t err_len = sizeof(err);
+    if (::getsockopt(sock_fd_, SOL_SOCKET, SO_ERROR, &err, &err_len) < 0) {
+      return std::error_code(errno, std::generic_category());
+    }
+    return std::error_code(err, std::generic_category());
+  }
+
+  /**
+   * @brief Get the socket type.
+   *
+   * Wraps `::getsockopt()` with `SO_TYPE` on `SOL_SOCKET`.
+   *
+   * @return The socket type (e.g., `SOCK_STREAM` or `SOCK_DGRAM`) on success,
+   *         or the current `errno` as a `std::error_code` on failure.
+   */
+  std::expected<int, std::error_code> type() {
+    int type;
+    socklen_t type_len = sizeof(type);
+    if (::getsockopt(sock_fd_, SOL_SOCKET, SO_TYPE, &type, &type_len) < 0) {
+      return std::unexpected(std::error_code(errno, std::generic_category()));
+    }
+    return type;
+  }
+
+  /**
+   * @brief Query whether the socket is listening for connections.
+   *
+   * Wraps `::getsockopt()` with `SO_ACCEPTCONN` on `SOL_SOCKET`.
+   *
+   * @return `true` if the socket is accepting connections, `false` otherwise,
+   *         or the current `errno` as a `std::error_code` on failure.
+   */
+  std::expected<bool, std::error_code> acceptconn() {
+    int is_listening;
+    socklen_t is_listening_len = sizeof(is_listening);
+    if (::getsockopt(sock_fd_, SOL_SOCKET, SO_ACCEPTCONN, &is_listening,
+                     &is_listening_len) < 0) {
+      return std::unexpected(std::error_code(errno, std::generic_category()));
+    }
+    return is_listening != 0;
+  }
+
+  /**
+   * @brief Enable or disable local address reuse.
+   *
+   * Wraps `::setsockopt()` with `SO_REUSEADDR` on `SOL_SOCKET`.
+   *
+   * @param enable `true` to enable, `false` to disable.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code reuseaddr(bool enable) {
+    const int on = enable ? 1 : 0;
+    if (::setsockopt(sock_fd_, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0) {
+      return std::error_code(errno, std::generic_category());
+    }
+    return {};
+  }
+
+  /**
+   * @brief Enable or disable local port reuse.
+   *
+   * Wraps `::setsockopt()` with `SO_REUSEPORT` on `SOL_SOCKET`.
+   *
+   * @param enable `true` to enable, `false` to disable.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code reuseport(bool enable) {
+    const int on = enable ? 1 : 0;
+    if (::setsockopt(sock_fd_, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) < 0) {
+      return std::error_code(errno, std::generic_category());
+    }
+    return {};
+  }
+
+  /**
+   * @brief Set the receive timeout for the socket.
+   *
+   * Wraps `::setsockopt()` with `SO_RCVTIMEO` on `SOL_SOCKET`.
+   *
+   * @param tv_sec Seconds part of the timeout.
+   * @param tv_usec Microseconds part of the timeout.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code recvtimeout(long tv_sec, long tv_usec) {
+    struct timeval tv = {.tv_sec = tv_sec, .tv_usec = tv_usec};
+    if (::setsockopt(sock_fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+      return std::error_code(errno, std::generic_category());
+    }
+    return {};
+  }
+
+  /**
+   * @brief Set the send timeout for the socket.
+   *
+   * Wraps `::setsockopt()` with `SO_SNDTIMEO` on `SOL_SOCKET`.
+   *
+   * @param tv_sec Seconds part of the timeout.
+   * @param tv_usec Microseconds part of the timeout.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code sendtimeout(long tv_sec, long tv_usec) {
+    struct timeval tv = {.tv_sec = tv_sec, .tv_usec = tv_usec};
+    if (::setsockopt(sock_fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
+      return std::error_code(errno, std::generic_category());
+    }
+    return {};
+  }
+
+  /**
+   * @brief Set the TCP user timeout.
+   *
+   * Wraps `::setsockopt()` with `TCP_USER_TIMEOUT` on `SOL_TCP`.
+   *
+   * @param time_ms Maximum time in milliseconds that transmitted data may
+   *        remain unacknowledged before the connection is forcefully closed;
+   *        `0` uses the system default.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code tcp_user_timeout(unsigned int time_ms) {
+    if (::setsockopt(sock_fd_, SOL_TCP, TCP_USER_TIMEOUT, &time_ms,
+                     sizeof(time_ms)) < 0) {
+      return std::error_code(errno, std::generic_category());
+    }
+    return {};
+  }
+
+  /**
+   * @brief Enable or disable `TCP_NODELAY`.
+   *
+   * Wraps `::setsockopt()` with `TCP_NODELAY` on `SOL_TCP`.
+   *
+   * @param enable `true` to disable Nagle's algorithm, `false` to enable it.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code tcp_nodelay(bool enable) {
+    const int on = enable ? 1 : 0;
+    if (::setsockopt(sock_fd_, SOL_TCP, TCP_NODELAY, &on, sizeof(on)) < 0) {
+      return std::error_code(errno, std::generic_category());
+    }
+    return {};
+  }
+
+  /**
    * @brief Enable TCP keepalive and configure its tuning parameters.
    *
    * Enables `SO_KEEPALIVE` and sets `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, and
    * `TCP_KEEPCNT` using `::setsockopt()`.
    *
+   * @param enable Whether to enable or disable TCP keepalive. If disabled,
+   *        the other parameters have no effect.
    * @param keepidle Idle time in seconds before keepalive probes start.
    * @param keepintvl Interval in seconds between keepalive probes.
    * @param keepcnt Number of probes sent before the connection is dropped.
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  std::error_code tcp_keepalive(int keepidle, int keepintvl, int keepcnt) {
-    int on{1};
-    if (::setsockopt(sock_fd_, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) < 0) {
-      return std::error_code(errno, std::generic_category());
-    }
+  std::error_code tcp_keepalive(bool enable, int keepidle, int keepintvl,
+                                int keepcnt) {
+    const int on = enable ? 1 : 0;
 
+    if (::setsockopt(sock_fd_, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) < 0) {
+      goto return_errno;
+    }
+    if (on == 0) {
+      goto return_success;
+    }
     if (::setsockopt(sock_fd_, SOL_TCP, TCP_KEEPIDLE, &keepidle,
                      sizeof(keepidle)) < 0) {
-      return std::error_code(errno, std::generic_category());
+      goto return_errno;
     }
-
     if (::setsockopt(sock_fd_, SOL_TCP, TCP_KEEPINTVL, &keepintvl,
                      sizeof(keepintvl)) < 0) {
-      return std::error_code(errno, std::generic_category());
+      goto return_errno;
     }
-
     if (::setsockopt(sock_fd_, SOL_TCP, TCP_KEEPCNT, &keepcnt,
                      sizeof(keepcnt)) < 0) {
-      return std::error_code(errno, std::generic_category());
+      goto return_errno;
     }
 
+  return_success:
     return {};
+  return_errno:
+    return std::error_code(errno, std::generic_category());
   }
 
  private:
