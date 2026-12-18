@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "knet/endpoint.h"
+#include "knet/message.h"
 
 namespace knet {
 
@@ -418,6 +419,141 @@ class socket {
     }
     return ret;
   }
+
+  /**
+   * @brief Receive a message with an optional peer address and control data.
+   *
+   * Wraps `::recvmsg()`. Payload data is written into the `iovec` referenced
+   * by `header`, the sender address is written into the endpoint referenced by
+   * `header` when present, and received ancillary data is written into the
+   * header's owned control-message storage. The kernel updates the header's
+   * `msg_namelen`, `msg_controllen`, and `msg_flags` fields; inspect
+   * `header.msghdr()` after the call to retrieve the actual address length,
+   * control-data length, and received message flags.
+   *
+   * The `buffer` and `endpoint` objects referenced by `header`, along with
+   * their underlying storage, must remain alive and unmoved during the call.
+   *
+   * @param header Message header describing the receive buffer and optional
+   *        endpoint and control-message storage.
+   * @param msg_flags Flags passed to `::recvmsg()` (e.g., `MSG_DONTWAIT`,
+   *        `MSG_PEEK`, `MSG_TRUNC`, or `MSG_CMSG_CLOEXEC`).
+   * @return Number of payload bytes received on success, or the current
+   *         `errno` as a `std::error_code` on failure. On stream sockets, `0`
+   *         means the peer closed the connection; on datagram sockets, `0`
+   *         indicates a zero-length datagram. With `MSG_TRUNC` on a datagram
+   *         socket, the return value is the real datagram length even when it
+   *         exceeds the receive buffer size. If received control data is
+   *         truncated, the call succeeds and sets `MSG_CTRUNC` in the header's
+   *         `msg_flags`.
+   */
+  inline std::expected<ssize_t, std::error_code> recvmsg(
+      knet::message_header& header, int msg_flags = 0) {
+    ssize_t ret = ::recvmsg(sock_fd_, header.msghdr(), msg_flags);
+    if (ret < 0) {
+      return std::unexpected(
+          std::make_error_code(static_cast<std::errc>(errno)));
+    }
+    return ret;
+  }
+
+  /**
+   * @brief Send a message with an optional destination address and control
+   *        data.
+   *
+   * Wraps `::sendmsg()` with `MSG_NOSIGNAL` always set, so writing to a closed
+   * peer does not raise `SIGPIPE`. Payload data is sent from the `iovec`
+   * referenced by `header`; for unconnected sockets, the destination address
+   * is taken from the endpoint referenced by `header`. Any control messages
+   * are sent from the header's owned control-message storage.
+   *
+   * The `buffer` and `endpoint` objects referenced by `header`, along with
+   * their underlying storage, must remain alive and unmoved during the call.
+   * For an unconnected datagram socket, `header` must contain a destination
+   * endpoint; otherwise the call fails with `EDESTADDRREQ`.
+   *
+   * @param header Message header describing the payload, optional destination
+   *        endpoint, and optional control messages.
+   * @param msg_flags Additional flags passed to `::sendmsg()` and combined
+   *        with `MSG_NOSIGNAL` (e.g., `MSG_DONTWAIT`).
+   * @return Number of payload bytes sent on success, or the current `errno` as
+   *         a `std::error_code` on failure. On stream sockets, the return value
+   *         may be fewer than the payload size. On datagram sockets, sends are
+   *         atomic and the return value equals the payload size. When the peer
+   *         of a stream connection has closed, `EPIPE` is returned without
+   *         raising `SIGPIPE`.
+   */
+  inline std::expected<ssize_t, std::error_code> sendmsg(
+      const knet::message_header& header, int msg_flags = 0) {
+    ssize_t ret =
+        ::sendmsg(sock_fd_, header.msghdr(), MSG_NOSIGNAL | msg_flags);
+    if (ret < 0) {
+      return std::unexpected(
+          std::make_error_code(static_cast<std::errc>(errno)));
+    }
+    return ret;
+  }
+
+  /**
+   * @brief Shut down part or all of a full-duplex connection.
+   *
+   * Wraps `::shutdown()`. Shutting down disables the selected direction(s) of
+   * data transfer without closing the socket descriptor or releasing its
+   * resources; the socket remains owned by this object and is closed by its
+   * destructor or move assignment.
+   *
+   * - `SHUT_RD` disables further receive operations.
+   * - `SHUT_WR` disables further send operations and causes the peer of a
+   *   connected stream socket to observe end-of-file after queued data has
+   *   been delivered.
+   * - `SHUT_RDWR` disables both send and receive operations.
+   *
+   * @param how Direction to shut down: `SHUT_RD`, `SHUT_WR`, or `SHUT_RDWR`.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure (e.g., `EBADF` for a moved-from
+   *         socket, `ENOTCONN` if the socket is not connected, or `EINVAL` for
+   *         an invalid `how`).
+   */
+  inline std::error_code shutdown(int how) {
+    int rc = ::shutdown(sock_fd_, how);
+    if (rc < 0) {
+      return std::make_error_code(static_cast<std::errc>(errno));
+    }
+    return {};
+  }
+
+  /**
+   * @brief Shut down the receive side of the connection.
+   *
+   * Equivalent to `shutdown(SHUT_RD)`. No further data can be received; on a
+   * connected stream socket, subsequent receives report end-of-file.
+   *
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  inline std::error_code shutdown_read() { return this->shutdown(SHUT_RD); }
+
+  /**
+   * @brief Shut down the send side of the connection.
+   *
+   * Equivalent to `shutdown(SHUT_WR)`. No further data can be sent; on a
+   * connected stream socket, the peer observes end-of-file after any queued
+   * data has been delivered, while this side remains able to receive.
+   *
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  inline std::error_code shutdown_write() { return this->shutdown(SHUT_WR); }
+
+  /**
+   * @brief Shut down both send and receive sides of the connection.
+   *
+   * Equivalent to `shutdown(SHUT_RDWR)`.
+   *
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  inline std::error_code shutdown_both() { return this->shutdown(SHUT_RDWR); }
 
   /**
    * @brief Get the local endpoint associated with the socket.
