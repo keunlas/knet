@@ -1,0 +1,42 @@
+PROJECT_NAME  = "KNet"
+PROJECT_BRIEF = "KNet is K-N-e-t"
+
+
+INPUT                   = ./include ./docs ./README.md
+RECURSIVE               = YES
+EXCLUDE_PATTERNS        = */docs/html/*
+FILE_PATTERNS           = *.cpp *c *.cc *.cxx *.h *.hpp *.hxx *.md
+EXCLUDE_SYMBOLS         =  
+USE_MDFILE_AS_MAINPAGE  = ./README.md
+
+
+OUTPUT_LANGUAGE         = English
+OUTPUT_DIRECTORY        = ./docs
+GENERATE_LATEX          = NO
+GENERATE_HTML           = YES
+HTML_OUTPUT             = html
+HTML_COLORSTYLE         = TOGGLE
+
+
+
+EXTRACT_ALL             = YES
+EXTRACT_PRIVATE         = NO
+EXTRACT_STATIC          = YES
+
+
+HAVE_DOT                = YES
+DOT_IMAGE_FORMAT        = svg
+INTERACTIVE_SVG         = YES
+UML_LOOK = YES
+DOT_GRAPH_MAX_NODES     = 100
+CLASS_GRAPH             = YES
+COLLABORATION_GRAPH     = YES
+CALL_GRAPH              = YES
+CALLER_GRAPH            = YES
+INCLUDE_GRAPH           = YES
+INCLUDED_BY_GRAPH       = YES
+
+
+GENERATE_TREEVIEW       = YES
+SEARCHENGINE            = YES
+SOURCE_BROWSER          = YES

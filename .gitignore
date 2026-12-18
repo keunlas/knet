@@ -11,22 +11,20 @@
 !.clang-format
 
 !README.md
-
 !LICENSE
 
-# !Doxyfile
+!Doxyfile
 
 !CMakeLists.txt
 !/CMakePresets.json
 
-# !/.github/**/*.yml
+!/.github/**/*.yml
 
 !/cmake/**/*.cmake
 !/cmake/**/*.cmake.*
 
-# !/deps/**/*
-# !/docs/**/*
-# /docs/html/
+!/docs/**/*.md
+/docs/html/
 
 !/include/**/*.h
 !/include/**/*.hpp
