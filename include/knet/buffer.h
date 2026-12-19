@@ -1,7 +1,7 @@
 #ifndef KNET_BUFFER_H_
 #define KNET_BUFFER_H_
 
-#include <sys/socket.h>
+#include <sys/uio.h>
 
 #include <cstddef>
 

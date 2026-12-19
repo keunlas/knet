@@ -3,8 +3,10 @@
 
 #include <netdb.h>
 
+#include <cerrno>
 #include <string>
 #include <system_error>
+#include <type_traits>
 
 namespace knet::gai {
 

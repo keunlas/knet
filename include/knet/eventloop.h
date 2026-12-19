@@ -3,15 +3,21 @@
 
 #include <liburing.h>
 #include <sys/eventfd.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
 #include <system_error>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace knet {
 
@@ -237,7 +243,7 @@ class eventloop {
     struct io_uring_sqe* sqe = get_sqe();
     if (!sqe) return;
     io_uring_prep_read(sqe, wakefd_, &wakebuf_, sizeof(wakebuf_), 0);
-    attach(sqe, [this](int res, unsigned flags) {
+    attach(sqe, [this](int res, unsigned /* flags */) {
       if (res == -1) {
         ::perror("wakeup");
       } else if (res < 0) {

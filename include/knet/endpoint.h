@@ -2,6 +2,7 @@
 #define KNET_ENDPOINT_H_
 
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>

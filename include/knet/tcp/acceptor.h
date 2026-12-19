@@ -1,8 +1,13 @@
 #ifndef KNET_ACCEPTOR_H_
 #define KNET_ACCEPTOR_H_
 
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include <expected>
 #include <system_error>
 
+#include "knet/endpoint.h"
 #include "knet/socket.h"
 
 namespace knet::tcp {
@@ -19,6 +24,7 @@ class acceptor {
     if (ec) return ec;
     ec = socket_.listen();
     if (ec) return ec;
+    return {};
   }
 
   std::expected<bool, std::error_code> listening() {

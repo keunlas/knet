@@ -1,8 +1,13 @@
 #ifndef KNET_RESOLVER_H_
 #define KNET_RESOLVER_H_
 
+#include <netdb.h>
+#include <sys/socket.h>
+
 #include <expected>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "knet/details/gai_error.h"

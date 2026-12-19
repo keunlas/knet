@@ -2,6 +2,7 @@
 #define KNET_MESSAGE_H_
 
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #include <cstddef>
 #include <cstring>
