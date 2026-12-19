@@ -88,6 +88,74 @@ void test_ipv6_endpoint() {
   assert(ep.to_string() == "[2001:db8::1]:443");
 }
 
+void test_in4_factory() {
+  const auto result = knet::endpoint::in4("192.0.2.42", 8080);
+
+  assert(result.has_value());
+  assert(result->family() == AF_INET);
+  assert(result->socklen() == sizeof(sockaddr_in));
+  assert(result->to_string() == "192.0.2.42:8080");
+
+  const auto expected = make_ipv4("192.0.2.42", 8080);
+  const auto* address = reinterpret_cast<const sockaddr_in*>(result->addr());
+  assert(address != nullptr);
+  assert(address->sin_family == AF_INET);
+  assert(address->sin_port == htons(8080));
+  assert(address->sin_addr.s_addr == expected.sin_addr.s_addr);
+}
+
+void test_in4_factory_port_boundaries() {
+  const auto zero = knet::endpoint::in4("0.0.0.0", 0);
+  assert(zero.has_value());
+  assert(zero->family() == AF_INET);
+  assert(zero->to_string() == "0.0.0.0:0");
+
+  const auto maximum = knet::endpoint::in4("255.255.255.255", 65535);
+  assert(maximum.has_value());
+  assert(maximum->family() == AF_INET);
+  assert(maximum->to_string() == "255.255.255.255:65535");
+}
+
+void test_in4_factory_rejects_invalid_address() {
+  const std::string invalid_addresses[] = {"", "256.0.0.1", "::1", "localhost"};
+
+  for (const auto& address : invalid_addresses) {
+    const auto result = knet::endpoint::in4(address, 80);
+    assert(!result.has_value());
+    assert(result.error() == std::make_error_code(std::errc::invalid_argument));
+    assert(result.error().category() == std::generic_category());
+  }
+}
+
+void test_in6_factory() {
+  const auto result = knet::endpoint::in6("2001:db8::1", 443);
+
+  assert(result.has_value());
+  assert(result->family() == AF_INET6);
+  assert(result->socklen() == sizeof(sockaddr_in6));
+  assert(result->to_string() == "[2001:db8::1]:443");
+
+  const auto expected = make_ipv6("2001:db8::1", 443);
+  const auto* address = reinterpret_cast<const sockaddr_in6*>(result->addr());
+  assert(address != nullptr);
+  assert(address->sin6_family == AF_INET6);
+  assert(address->sin6_port == htons(443));
+  assert(std::memcmp(&address->sin6_addr, &expected.sin6_addr,
+                     sizeof(expected.sin6_addr)) == 0);
+}
+
+void test_in6_factory_rejects_invalid_address() {
+  const std::string invalid_addresses[] = {"", "127.0.0.1", "2001:db8::g",
+                                           "localhost"};
+
+  for (const auto& address : invalid_addresses) {
+    const auto result = knet::endpoint::in6(address, 443);
+    assert(!result.has_value());
+    assert(result.error() == std::make_error_code(std::errc::invalid_argument));
+    assert(result.error().category() == std::generic_category());
+  }
+}
+
 void test_mutable_and_const_addr() {
   auto sa = make_ipv4("127.0.0.1", 8080);
   knet::endpoint ep(&sa, sizeof(sa));
@@ -198,6 +266,83 @@ void test_unix_pathname_without_terminator() {
 
   assert(ep.family() == AF_UNIX);
   assert(ep.to_string() == std::string(sizeof(sa.sun_path), fill));
+}
+
+void test_un_factory_pathname() {
+  constexpr std::string_view path = "/tmp/knet-factory.sock";
+  const auto result = knet::endpoint::un(std::string(path));
+
+  assert(result.has_value());
+  assert(result->family() == AF_UNIX);
+  assert(result->socklen() ==
+         static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size()));
+  assert(result->to_string() == path);
+
+  const auto* address = reinterpret_cast<const sockaddr_un*>(result->addr());
+  assert(address != nullptr);
+  assert(std::memcmp(address->sun_path, path.data(), path.size()) == 0);
+  assert(address->sun_path[path.size()] == '\0');
+
+  const auto explicit_pathname = knet::endpoint::un(std::string(path), false);
+  assert(explicit_pathname.has_value());
+  assert(explicit_pathname->socklen() == result->socklen());
+  assert(explicit_pathname->to_string() == path);
+}
+
+void test_un_factory_abstract() {
+  constexpr std::string_view name = "knet-factory-abstract";
+  const auto result = knet::endpoint::un(std::string(name), true);
+
+  assert(result.has_value());
+  assert(result->family() == AF_UNIX);
+  assert(result->socklen() ==
+         static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 +
+                                name.size()));
+  assert(result->to_string() == std::format("@{}", name));
+
+  const auto* address = reinterpret_cast<const sockaddr_un*>(result->addr());
+  assert(address != nullptr);
+  assert(address->sun_path[0] == '\0');
+  assert(std::memcmp(address->sun_path + 1, name.data(), name.size()) == 0);
+  assert(address->sun_path[1 + name.size()] == '\0');
+}
+
+void test_un_factory_empty_path() {
+  const auto unnamed = knet::endpoint::un("");
+  assert(unnamed.has_value());
+  assert(unnamed->family() == AF_UNIX);
+  assert(unnamed->socklen() ==
+         static_cast<socklen_t>(offsetof(sockaddr_un, sun_path)));
+  assert(unnamed->to_string() == "<unnamed>");
+
+  const auto abstract_unnamed = knet::endpoint::un("", true);
+  assert(abstract_unnamed.has_value());
+  assert(abstract_unnamed->family() == AF_UNIX);
+  assert(abstract_unnamed->socklen() == unnamed->socklen());
+  assert(abstract_unnamed->to_string() == "<unnamed>");
+}
+
+void test_un_factory_truncates_oversized_paths() {
+  constexpr std::size_t sun_path_size = sizeof(sockaddr_un::sun_path);
+  const std::string oversized_pathname(sun_path_size + 16, 'p');
+  const auto pathname = knet::endpoint::un(oversized_pathname);
+
+  assert(pathname.has_value());
+  assert(pathname->family() == AF_UNIX);
+  assert(
+      pathname->socklen() ==
+      static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + sun_path_size));
+  assert(pathname->to_string() == std::string(sun_path_size, 'p'));
+
+  const std::string oversized_abstract(sun_path_size + 16, 'a');
+  const auto abstract = knet::endpoint::un(oversized_abstract, true);
+
+  assert(abstract.has_value());
+  assert(abstract->family() == AF_UNIX);
+  assert(abstract->socklen() ==
+         static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 +
+                                (sun_path_size - 1)));
+  assert(abstract->to_string() == "@" + std::string(sun_path_size - 1, 'a'));
 }
 
 void test_unknown_address_family() {
@@ -339,6 +484,11 @@ int main() {
   test_default_constructed_endpoint();
   test_ipv4_endpoint();
   test_ipv6_endpoint();
+  test_in4_factory();
+  test_in4_factory_port_boundaries();
+  test_in4_factory_rejects_invalid_address();
+  test_in6_factory();
+  test_in6_factory_rejects_invalid_address();
   test_mutable_and_const_addr();
   test_unix_abstract_endpoint();
   test_unix_abstract_endpoint_respects_declared_length();
@@ -346,6 +496,10 @@ int main() {
   test_unix_pathname_endpoint();
   test_unix_pathname_respects_declared_length();
   test_unix_pathname_without_terminator();
+  test_un_factory_pathname();
+  test_un_factory_abstract();
+  test_un_factory_empty_path();
+  test_un_factory_truncates_oversized_paths();
   test_unknown_address_family();
   test_format_and_stream_output();
   test_storage_copy_constructor();

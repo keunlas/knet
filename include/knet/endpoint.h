@@ -1,15 +1,21 @@
 #ifndef KNET_ENDPOINT_H_
 #define KNET_ENDPOINT_H_
 
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <expected>
 #include <format>
 #include <ostream>
 #include <string>
+#include <system_error>
 
 #include "knet/details/gai_error.h"
 
@@ -168,6 +174,103 @@ class endpoint {
 
     // Fallback
     return std::format("<unknown family={}>", family());
+  }
+
+ public:
+  /**
+   * @brief Construct an IPv4 endpoint from a numeric address and port.
+   *
+   * Parses `address` with `inet_pton(AF_INET, ...)`; hostnames and IPv6
+   * literals are rejected. The port is converted to network byte order and
+   * stored in a `sockaddr_in`.
+   *
+   * @param address IPv4 address in dotted-decimal notation (e.g.,
+   *        `"192.0.2.1"`).
+   * @param port Port number in host byte order.
+   * @return An `AF_INET` endpoint with `socklen() == sizeof(sockaddr_in)` on
+   *         success; `std::errc::invalid_argument` if `address` is not a valid
+   *         IPv4 address; or the current `errno` in the generic category if
+   *         `inet_pton()` fails.
+   */
+  static inline std::expected<knet::endpoint, std::error_code> in4(
+      const std::string& address, std::uint16_t port) {
+    struct sockaddr_in sin{.sin_family = AF_INET, .sin_port = ::htons(port)};
+    const int rc = ::inet_pton(AF_INET, address.c_str(), &sin.sin_addr);
+    if (rc == 0) {
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    } else if (rc == -1) {
+      return std::unexpected(std::error_code(errno, std::generic_category()));
+    }
+    return knet::endpoint(&sin, sizeof(sin));
+  }
+
+  /**
+   * @brief Construct an IPv6 endpoint from a numeric address and port.
+   *
+   * Parses `address` with `inet_pton(AF_INET6, ...)`; hostnames and IPv4
+   * literals are rejected. The port is converted to network byte order and
+   * stored in a `sockaddr_in6`.
+   *
+   * @param address IPv6 address in standard text notation (e.g.,
+   *        `"2001:db8::1"`).
+   * @param port Port number in host byte order.
+   * @return An `AF_INET6` endpoint with `socklen() == sizeof(sockaddr_in6)` on
+   *         success; `std::errc::invalid_argument` if `address` is not a valid
+   *         IPv6 address; or the current `errno` in the generic category if
+   *         `inet_pton()` fails.
+   */
+  static inline std::expected<knet::endpoint, std::error_code> in6(
+      const std::string& address, std::uint16_t port) {
+    struct sockaddr_in6 sin6{.sin6_family = AF_INET6,
+                             .sin6_port = ::htons(port)};
+    const int rc = ::inet_pton(AF_INET6, address.c_str(), &sin6.sin6_addr);
+    if (rc == 0) {
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    } else if (rc == -1) {
+      return std::unexpected(std::error_code(errno, std::generic_category()));
+    }
+    return knet::endpoint(&sin6, sizeof(sin6));
+  }
+
+  /**
+   * @brief Construct a Unix domain endpoint from a socket path.
+   *
+   * Initializes a `sockaddr_un` with `AF_UNIX`. When `is_abstract` is
+   * `false`, `path` is copied to `sun_path` as a filesystem pathname. When
+   * `is_abstract` is `true`, `path` is encoded in the Linux abstract
+   * namespace by setting `sun_path[0]` to `'\0'` and copying `path` starting
+   * at `sun_path[1]`; `path` must not include that leading null byte itself.
+   *
+   * If `path` is empty, an unnamed endpoint with
+   * `socklen() == offsetof(sockaddr_un, sun_path)` is returned and
+   * `is_abstract` has no effect. Otherwise, the path is truncated to fit
+   * `sun_path`, leaving one byte for the leading null byte in the abstract
+   * namespace.
+   *
+   * @param path Filesystem pathname or abstract socket name.
+   * @param is_abstract `true` to encode `path` in the Linux abstract
+   *        namespace, or `false` (the default) for a filesystem pathname.
+   * @return An `AF_UNIX` endpoint whose `socklen()` is
+   *         `offsetof(sockaddr_un, sun_path) + copied_length`, plus one for
+   *         the leading null byte when `is_abstract` is `true`.
+   */
+  static inline std::expected<knet::endpoint, std::error_code> un(
+      const std::string& path, bool is_abstract = false) {
+    struct sockaddr_un sun{.sun_family = AF_UNIX};
+    constexpr std::size_t sun_path_offset =
+        offsetof(struct sockaddr_un, sun_path);
+    if (path.empty()) {
+      return knet::endpoint(&sun, sun_path_offset);
+    }
+
+    constexpr std::size_t sun_path_size = sizeof(sun.sun_path);
+    const std::size_t max_path_len = sun_path_size - (is_abstract ? 1 : 0);
+    char* path_begin = is_abstract ? sun.sun_path + 1 : sun.sun_path;
+    const std::size_t path_len = std::min(max_path_len, path.size());
+    std::memcpy(path_begin, path.c_str(), path_len);
+    return knet::endpoint(&sun,
+                          static_cast<socklen_t>(sun_path_offset + path_len +
+                                                 (is_abstract ? 1 : 0)));
   }
 
  private:
