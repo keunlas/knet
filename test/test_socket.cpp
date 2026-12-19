@@ -917,6 +917,30 @@ void test_socket_options() {
   assert(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPCNT) == 5);
 }
 
+void test_ip_and_timestamp_options() {
+  knet::socket datagram(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+
+  assert_success(datagram.ip_pktinfo(true));
+  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_PKTINFO) == 1);
+  assert_success(datagram.ip_pktinfo(false));
+  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_PKTINFO) == 0);
+
+  assert_success(datagram.ip_recvttl(true));
+  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTTL) == 1);
+  assert_success(datagram.ip_recvttl(false));
+  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTTL) == 0);
+
+  assert_success(datagram.ip_recvtos(true));
+  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTOS) == 1);
+  assert_success(datagram.ip_recvtos(false));
+  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTOS) == 0);
+
+  assert_success(datagram.timestampns(true));
+  assert(get_option<int>(datagram.fd(), SOL_SOCKET, SO_TIMESTAMPNS) == 1);
+  assert_success(datagram.timestampns(false));
+  assert(get_option<int>(datagram.fd(), SOL_SOCKET, SO_TIMESTAMPNS) == 0);
+}
+
 void test_tcp_options_reject_non_tcp_socket() {
   knet::socket datagram(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 
@@ -1061,6 +1085,10 @@ void test_moved_from_socket_reports_errors() {
 
   assert(source.reuseaddr(true) == expected);
   assert(source.reuseport(true) == expected);
+  assert(source.ip_pktinfo(true) == expected);
+  assert(source.ip_recvttl(true) == expected);
+  assert(source.ip_recvtos(true) == expected);
+  assert(source.timestampns(true) == expected);
   assert(source.recvtimeout(1, 0) == expected);
   assert(source.sendtimeout(1, 0) == expected);
   assert(source.tcp_user_timeout(1000) == expected);
@@ -1093,6 +1121,7 @@ int main() {
   test_datagram_sendmsg_and_recvmsg();
   test_sendmsg_recvmsg_with_control_message();
   test_socket_options();
+  test_ip_and_timestamp_options();
   test_tcp_options_reject_non_tcp_socket();
   test_tcp_keepalive_rejects_invalid_tuning();
   test_nonblocking_connect_error_is_reported_and_cleared();

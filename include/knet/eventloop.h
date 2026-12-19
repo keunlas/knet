@@ -374,11 +374,14 @@ class eventloop {
   struct io_uring ring_{};
   std::atomic_bool running_{false};
   std::atomic_bool stop_requested_{false};
+
   // Contexts are created and consumed only on the owner thread.
   uint64_t next_ctx_idx_{0};
   std::unordered_map<uint64_t, knet::operate_context> ctxs_{};
+
   int wakefd_{-1};
   eventfd_t wakebuf_{};
+
   std::mutex pendings_mutex_{};
   // Accessed only on the owner thread.
   bool calling_pendings_{false};

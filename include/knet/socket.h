@@ -657,11 +657,7 @@ class socket {
    *         `std::error_code` on failure.
    */
   std::error_code reuseaddr(bool enable) {
-    const int on = enable ? 1 : 0;
-    if (::setsockopt(sock_fd_, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0) {
-      return std::error_code(errno, std::generic_category());
-    }
-    return {};
+    return set_bool_option(SOL_SOCKET, SO_REUSEADDR, enable);
   }
 
   /**
@@ -674,11 +670,22 @@ class socket {
    *         `std::error_code` on failure.
    */
   std::error_code reuseport(bool enable) {
-    const int on = enable ? 1 : 0;
-    if (::setsockopt(sock_fd_, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) < 0) {
-      return std::error_code(errno, std::generic_category());
-    }
-    return {};
+    return set_bool_option(SOL_SOCKET, SO_REUSEPORT, enable);
+  }
+
+  /**
+   * @brief Enable or disable nanosecond receive timestamps.
+   *
+   * Wraps `::setsockopt()` with `SO_TIMESTAMPNS` on `SOL_SOCKET`. When
+   * enabled, received data provides an `SCM_TIMESTAMPNS` ancillary message
+   * containing a `struct timespec` receive timestamp.
+   *
+   * @param enable `true` to enable, `false` to disable.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code timestampns(bool enable) {
+    return set_bool_option(SOL_SOCKET, SO_TIMESTAMPNS, enable);
   }
 
   /**
@@ -718,6 +725,51 @@ class socket {
   }
 
   /**
+   * @brief Enable or disable delivery of IPv4 packet information.
+   *
+   * Wraps `::setsockopt()` with `IP_PKTINFO` on `IPPROTO_IP`. When enabled,
+   * received datagrams provide an `IP_PKTINFO` ancillary message describing
+   * the destination address and incoming interface.
+   *
+   * @param enable `true` to enable, `false` to disable.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code ip_pktinfo(bool enable) {
+    return set_bool_option(IPPROTO_IP, IP_PKTINFO, enable);
+  }
+
+  /**
+   * @brief Enable or disable delivery of the received IPv4 TTL.
+   *
+   * Wraps `::setsockopt()` with `IP_RECVTTL` on `IPPROTO_IP`. When enabled,
+   * received datagrams provide an `IP_TTL` ancillary message containing the
+   * packet's Time-To-Live value.
+   *
+   * @param enable `true` to enable, `false` to disable.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code ip_recvttl(bool enable) {
+    return set_bool_option(IPPROTO_IP, IP_RECVTTL, enable);
+  }
+
+  /**
+   * @brief Enable or disable delivery of the received IPv4 TOS.
+   *
+   * Wraps `::setsockopt()` with `IP_RECVTOS` on `IPPROTO_IP`. When enabled,
+   * received datagrams provide an `IP_TOS` ancillary message containing the
+   * packet's Type-Of-Service byte.
+   *
+   * @param enable `true` to enable, `false` to disable.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code ip_recvtos(bool enable) {
+    return set_bool_option(IPPROTO_IP, IP_RECVTOS, enable);
+  }
+
+  /**
    * @brief Set the TCP user timeout.
    *
    * Wraps `::setsockopt()` with `TCP_USER_TIMEOUT` on `SOL_TCP`.
@@ -746,11 +798,7 @@ class socket {
    *         `std::error_code` on failure.
    */
   std::error_code tcp_nodelay(bool enable) {
-    const int on = enable ? 1 : 0;
-    if (::setsockopt(sock_fd_, SOL_TCP, TCP_NODELAY, &on, sizeof(on)) < 0) {
-      return std::error_code(errno, std::generic_category());
-    }
-    return {};
+    return set_bool_option(SOL_TCP, TCP_NODELAY, enable);
   }
 
   /**
@@ -798,6 +846,23 @@ class socket {
   }
 
  private:
+  /**
+   * @brief Enable or disable a boolean socket option.
+   *
+   * @param level Protocol level passed to `::setsockopt()`.
+   * @param option Option name passed to `::setsockopt()`.
+   * @param enable `true` to set the option to `1`, `false` to set it to `0`.
+   * @return Empty error code on success, or the current `errno` as a
+   *         `std::error_code` on failure.
+   */
+  std::error_code set_bool_option(int level, int option, bool enable) {
+    const int on = enable ? 1 : 0;
+    if (::setsockopt(sock_fd_, level, option, &on, sizeof(on)) < 0) {
+      return std::error_code(errno, std::generic_category());
+    }
+    return {};
+  }
+
   /**
    * @brief Close the current descriptor (if any) and adopt a new one.
    *
