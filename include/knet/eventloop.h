@@ -206,11 +206,13 @@ class eventloop {
 
   uint64_t attach(struct io_uring_sqe* sqe,
                   std::function<void(int res, unsigned flags)> done) {
-    uint64_t ctx_idx = snowflake();
+    require_owner_thread("eventloop::attach called from non-owner thread");
+
+    uint64_t ctx_idx = next_ctx_idx_++;
     knet::operate_context ctx(std::move(done));
-    {
-      std::lock_guard guard(ctx_mtx_);
-      ctxs_.emplace(ctx_idx, std::move(ctx));
+    const bool inserted = ctxs_.emplace(ctx_idx, std::move(ctx)).second;
+    if (!inserted) {
+      throw std::runtime_error("eventloop context id exhausted");
     }
     io_uring_sqe_set_data64(sqe, ctx_idx);
     return ctx_idx;
@@ -262,13 +264,10 @@ class eventloop {
   void dispatch(struct io_uring_cqe* cqe) {
     uint64_t ctx_idx = io_uring_cqe_get_data64(cqe);
     knet::operate_context ctx{};
-    {
-      std::lock_guard guard(ctx_mtx_);
-      auto it = ctxs_.find(ctx_idx);
-      if (it != ctxs_.end()) {
-        ctx = std::move(it->second);
-        ctxs_.erase(ctx_idx);
-      }
+    auto it = ctxs_.find(ctx_idx);
+    if (it != ctxs_.end()) {
+      ctx = std::move(it->second);
+      ctxs_.erase(ctx_idx);
     }
     if (ctx.done) ctx.done(cqe->res, cqe->flags);
   }
@@ -282,7 +281,6 @@ class eventloop {
   }
 
   bool has_pending_ctxs() {
-    std::lock_guard guard(ctx_mtx_);
     return !ctxs_.empty();
   }
 
@@ -303,18 +301,13 @@ class eventloop {
     }
   }
 
-  static uint64_t snowflake() {
-    // I think a uint64 number is never exhausted here.
-    static thread_local std::atomic_uint64_t n{0};
-    return n.fetch_add(1);
-  }
-
  private:
   unsigned int qd_;
   unsigned int flags_;
   struct io_uring ring_{};
   std::atomic_bool stop_{true};
-  std::mutex ctx_mtx_{};
+  // Contexts are created and consumed only on the owner thread.
+  uint64_t next_ctx_idx_{0};
   std::unordered_map<uint64_t, knet::operate_context> ctxs_{};
   int wakefd_{-1};
   eventfd_t wakebuf_{};
