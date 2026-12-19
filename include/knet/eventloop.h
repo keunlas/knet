@@ -59,7 +59,7 @@ class eventloop {
   }
 
   ~eventloop() {
-    assert(stop_.load(std::memory_order_acquire));
+    assert(!running_.load(std::memory_order_acquire));
     const bool on_owner_thread = thread_check();
     assert(on_owner_thread);
     if (!on_owner_thread) std::terminate();
@@ -80,8 +80,13 @@ class eventloop {
   void run() {
     require_owner_thread("eventloop::run called from non-owner thread");
 
-    if (stop_.exchange(false, std::memory_order_acq_rel) == false) {
+    if (running_.exchange(true, std::memory_order_acq_rel)) {
       throw std::system_error(EALREADY, std::generic_category());
+    }
+
+    if (stop_requested_.exchange(false, std::memory_order_acq_rel)) {
+      running_.store(false, std::memory_order_release);
+      return;
     }
 
     std::exception_ptr error;
@@ -91,7 +96,7 @@ class eventloop {
       const unsigned int wait_nr{1};
       struct io_uring_cqe* dummy_sqe{nullptr};
       struct __kernel_timespec timeout{.tv_sec = 8, .tv_nsec = 0};
-      while (!stop_.load(std::memory_order_acquire)) {
+      while (!stop_requested_.load(std::memory_order_acquire)) {
         // to submit and wait
         int ret = io_uring_submit_and_wait_timeout(&ring_, &dummy_sqe, wait_nr,
                                                    &timeout, nullptr);
@@ -109,7 +114,7 @@ class eventloop {
           while (io_uring_cqe_iter_next(&it, &cqe)) {
             if (auto dispatch_error = dispatch(cqe)) {
               if (!error) error = std::move(dispatch_error);
-              stop_.store(true, std::memory_order_release);
+              stop_requested_.store(true, std::memory_order_release);
             }
             count += 1;
           }
@@ -131,7 +136,7 @@ class eventloop {
           }
         } catch (...) {
           if (!error) error = std::current_exception();
-          stop_.store(true, std::memory_order_release);
+          stop_requested_.store(true, std::memory_order_release);
         }
         calling_pendings_ = false;
       }
@@ -139,7 +144,7 @@ class eventloop {
       if (!error) error = std::current_exception();
     }
 
-    stop_.store(true, std::memory_order_release);
+    stop_requested_.store(true, std::memory_order_release);
 
     try {
       cleanup(error);
@@ -147,12 +152,15 @@ class eventloop {
       if (!error) error = std::current_exception();
     }
 
+    stop_requested_.store(false, std::memory_order_release);
+    running_.store(false, std::memory_order_release);
+
     if (error) std::rethrow_exception(error);
   }
 
   void stop() {
-    stop_.exchange(true, std::memory_order_acq_rel);
-    queue_in_loop([this]() { wakeup(); });
+    stop_requested_.store(true, std::memory_order_release);
+    wakeup();
   }
 
   void run_in_loop(std::function<void()> cb) {
@@ -169,14 +177,17 @@ class eventloop {
       pendings_.push_back(std::move(cb));
     }
     if (!thread_check() || calling_pendings_ ||
-        stop_.load(std::memory_order_acquire)) {
+        !running_.load(std::memory_order_acquire)) {
       wakeup();
     }
   }
 
   struct io_uring_sqe* get_sqe() {
     require_owner_thread("eventloop::get_sqe called from non-owner thread");
-    if (stop_.load(std::memory_order_acquire)) return nullptr;
+    if (!running_.load(std::memory_order_acquire) ||
+        stop_requested_.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
 
     struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
     if (sqe) return sqe;
@@ -341,7 +352,8 @@ class eventloop {
   unsigned int qd_;
   unsigned int flags_;
   struct io_uring ring_{};
-  std::atomic_bool stop_{true};
+  std::atomic_bool running_{false};
+  std::atomic_bool stop_requested_{false};
   // Contexts are created and consumed only on the owner thread.
   uint64_t next_ctx_idx_{0};
   std::unordered_map<uint64_t, knet::operate_context> ctxs_{};
