@@ -112,21 +112,11 @@ class eventloop {
           }
         } else {
           // `ret` is the number of submmited submission queue entires
-
-          // to conduct a batch of completion queue entires
-          unsigned count = 0;
-          struct io_uring_cqe* cqe;
-          struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
-          while (io_uring_cqe_iter_next(&it, &cqe)) {
-            if (auto dispatch_error = dispatch(cqe)) {
-              if (!error) error = std::move(dispatch_error);
-              stop_requested_.store(true, std::memory_order_release);
-            }
-            count += 1;
+          error = dispatch_cqes(std::move(error));
+          if (error) {
+            stop_requested_.store(true, std::memory_order_release);
+            break;
           }
-          if (count > 0) io_uring_cq_advance(&ring_, count);
-
-          if (error) break;
         }
 
         // to conduct pendings
@@ -297,34 +287,58 @@ class eventloop {
                                 "io_uring_wait_cqe");
       }
 
-      unsigned count = 0;
-      struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
-      while (io_uring_cqe_iter_next(&it, &cqe)) {
+      error = dispatch_cqes(std::move(error));
+    }
+  }
+
+  std::exception_ptr dispatch_cqes(std::exception_ptr error) {
+    struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
+    const unsigned int start_head = it.head;
+    struct io_uring_cqe* cqe;
+    while (io_uring_cqe_iter_next(&it, &cqe)) {
+      if (cqe->flags & IORING_CQE_F_SKIP) continue;
+
+      try {
         if (auto dispatch_error = dispatch(cqe)) {
           if (!error) error = std::move(dispatch_error);
         }
-        count += 1;
+      } catch (...) {
+        if (!error) error = std::current_exception();
       }
-      if (count > 0) io_uring_cq_advance(&ring_, count);
     }
+
+    // Big CQEs (IORING_CQE_F_32) occupy two physical CQ slots.
+    const unsigned int slots = it.head - start_head;
+    if (slots > 0) io_uring_cq_advance(&ring_, slots);
+    return error;
   }
 
   std::exception_ptr dispatch(struct io_uring_cqe* cqe) {
     uint64_t ctx_idx = io_uring_cqe_get_data64(cqe);
-    knet::operate_context ctx{};
     auto it = ctxs_.find(ctx_idx);
-    if (it != ctxs_.end()) {
-      ctx = std::move(it->second);
-      ctxs_.erase(ctx_idx);
-    }
-    if (!ctx.done) return {};
+    if (it == ctxs_.end()) return {};
 
-    try {
-      ctx.done(cqe->res, cqe->flags);
-    } catch (...) {
-      return std::current_exception();
+    auto node = ctxs_.extract(it);
+    auto& ctx = node.mapped();
+    std::exception_ptr error;
+
+    if (ctx.done) {
+      try {
+        ctx.done(cqe->res, cqe->flags);
+      } catch (...) {
+        error = std::current_exception();
+      }
     }
-    return {};
+
+    // Multishot requests reuse the same user_data for subsequent completions.
+    if (cqe->flags & IORING_CQE_F_MORE) {
+      const bool inserted = ctxs_.insert(std::move(node)).inserted;
+      if (!inserted && !error) {
+        error = std::make_exception_ptr(
+            std::runtime_error("eventloop context id exhausted"));
+      }
+    }
+    return error;
   }
 
   int submit_sqes() {
