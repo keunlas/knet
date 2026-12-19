@@ -59,7 +59,7 @@ class eventloop {
   }
 
   ~eventloop() {
-    assert(stop_.load(std::memory_order_release));
+    assert(stop_.load(std::memory_order_acquire));
     const bool on_owner_thread = thread_check();
     assert(on_owner_thread);
     if (!on_owner_thread) std::terminate();
@@ -119,7 +119,7 @@ class eventloop {
         }
 
         // to conduct pendings
-        calling_pendings_.store(true, std::memory_order_acquire);
+        calling_pendings_ = true;
         try {
           std::vector<std::function<void()>> tmp_pendings;
           {
@@ -133,7 +133,7 @@ class eventloop {
           if (!error) error = std::current_exception();
           stop_.store(true, std::memory_order_release);
         }
-        calling_pendings_.store(false, std::memory_order_release);
+        calling_pendings_ = false;
       }
     } catch (...) {
       if (!error) error = std::current_exception();
@@ -225,7 +225,7 @@ class eventloop {
   void init_wakeup() {
     struct io_uring_sqe* sqe = get_sqe();
     if (!sqe) return;
-    io_uring_prep_read(sqe, wakefd_, &wakebuf_, sizeof(wakebuf_), MSG_WAITALL);
+    io_uring_prep_read(sqe, wakefd_, &wakebuf_, sizeof(wakebuf_), 0);
     attach(sqe, [this](int res, unsigned flags) {
       if (res == -1) {
         ::perror("wakeup");
@@ -348,7 +348,8 @@ class eventloop {
   int wakefd_{-1};
   eventfd_t wakebuf_{};
   std::mutex pendings_mutex_{};
-  std::atomic_bool calling_pendings_{false};
+  // Accessed only on the owner thread.
+  bool calling_pendings_{false};
   std::vector<std::function<void()>> pendings_{};
 };
 
