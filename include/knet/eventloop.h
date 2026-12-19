@@ -83,73 +83,69 @@ class eventloop {
       throw std::system_error(EALREADY, std::generic_category());
     }
 
-    init_wakeup();
+    std::exception_ptr error;
+    try {
+      init_wakeup();
 
-    const unsigned int wait_nr{1};
-    struct io_uring_cqe* dummy_sqe{nullptr};
-    struct __kernel_timespec timeout{.tv_sec = 8, .tv_nsec = 0};
-    while (!stop_.load(std::memory_order_acquire)) {
-      // to submit and wait
-      int ret = io_uring_submit_and_wait_timeout(&ring_, &dummy_sqe, wait_nr,
-                                                 &timeout, nullptr);
-      if (ret < 0) {
-        if (ret == -ETIME || ret == -EINTR || ret == -EAGAIN) continue;
-        throw std::system_error(-ret, std::generic_category());
-      } else {
-        // `ret` is the number of submmited submission queue entires
-      }
-
-      // to conduct a batch of completion queue entires
-      unsigned count = 0;
-      struct io_uring_cqe* cqe;
-      struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
-      while (io_uring_cqe_iter_next(&it, &cqe)) {
-        dispatch(cqe);
-        count += 1;
-      }
-      if (count > 0) io_uring_cq_advance(&ring_, count);
-
-      // to conduct pendings
-      calling_pendings_.store(true, std::memory_order_acquire);
-      {
-        std::vector<std::function<void()>> tmp_pendings;
-        {
-          std::lock_guard<std::mutex> guard(pendings_mutex_);
-          tmp_pendings.swap(pendings_);
-        }
-        for (auto&& pending : tmp_pendings) {
-          pending();
-        }
-      }
-      calling_pendings_.store(false, std::memory_order_release);
-    }
-
-    // Cancel and drain all in-flight requests before leaving the ring.
-    int ret = submit_sqes();
-    if (ret < 0) {
-      throw std::system_error(-ret, std::system_category(), "io_uring_submit");
-    }
-
-    if (has_pending_ctxs()) {
-      cancel_all_prep();
-      while (has_pending_ctxs()) {
-        struct io_uring_cqe* cqe{nullptr};
-        ret = io_uring_wait_cqe(&ring_, &cqe);
+      const unsigned int wait_nr{1};
+      struct io_uring_cqe* dummy_sqe{nullptr};
+      struct __kernel_timespec timeout{.tv_sec = 8, .tv_nsec = 0};
+      while (!stop_.load(std::memory_order_acquire)) {
+        // to submit and wait
+        int ret = io_uring_submit_and_wait_timeout(&ring_, &dummy_sqe, wait_nr,
+                                                   &timeout, nullptr);
         if (ret < 0) {
-          if (ret == -EINTR) continue;
-          throw std::system_error(-ret, std::system_category(),
-                                  "io_uring_wait_cqe");
+          if (ret == -ETIME || ret == -EINTR || ret == -EAGAIN) continue;
+          throw std::system_error(-ret, std::generic_category());
+        } else {
+          // `ret` is the number of submmited submission queue entires
         }
 
+        // to conduct a batch of completion queue entires
         unsigned count = 0;
+        struct io_uring_cqe* cqe;
         struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
         while (io_uring_cqe_iter_next(&it, &cqe)) {
-          dispatch(cqe);
+          if (auto dispatch_error = dispatch(cqe)) {
+            if (!error) error = std::move(dispatch_error);
+            stop_.store(true, std::memory_order_release);
+          }
           count += 1;
         }
         if (count > 0) io_uring_cq_advance(&ring_, count);
+
+        if (error) break;
+
+        // to conduct pendings
+        calling_pendings_.store(true, std::memory_order_acquire);
+        try {
+          std::vector<std::function<void()>> tmp_pendings;
+          {
+            std::lock_guard<std::mutex> guard(pendings_mutex_);
+            tmp_pendings.swap(pendings_);
+          }
+          for (auto&& pending : tmp_pendings) {
+            pending();
+          }
+        } catch (...) {
+          if (!error) error = std::current_exception();
+          stop_.store(true, std::memory_order_release);
+        }
+        calling_pendings_.store(false, std::memory_order_release);
       }
+    } catch (...) {
+      if (!error) error = std::current_exception();
     }
+
+    stop_.store(true, std::memory_order_release);
+
+    try {
+      cleanup(error);
+    } catch (...) {
+      if (!error) error = std::current_exception();
+    }
+
+    if (error) std::rethrow_exception(error);
   }
 
   void stop() {
@@ -261,7 +257,39 @@ class eventloop {
     }
   }
 
-  void dispatch(struct io_uring_cqe* cqe) {
+  void cleanup(std::exception_ptr& error) {
+    // Cancel and drain all in-flight requests before leaving the ring.
+    int ret = submit_sqes();
+    if (ret < 0) {
+      throw std::system_error(-ret, std::system_category(), "io_uring_submit");
+    }
+
+    if (!has_pending_ctxs()) return;
+
+    cancel_all_prep();
+
+    while (has_pending_ctxs()) {
+      struct io_uring_cqe* cqe{nullptr};
+      ret = io_uring_wait_cqe(&ring_, &cqe);
+      if (ret < 0) {
+        if (ret == -EINTR) continue;
+        throw std::system_error(-ret, std::system_category(),
+                                "io_uring_wait_cqe");
+      }
+
+      unsigned count = 0;
+      struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
+      while (io_uring_cqe_iter_next(&it, &cqe)) {
+        if (auto dispatch_error = dispatch(cqe)) {
+          if (!error) error = std::move(dispatch_error);
+        }
+        count += 1;
+      }
+      if (count > 0) io_uring_cq_advance(&ring_, count);
+    }
+  }
+
+  std::exception_ptr dispatch(struct io_uring_cqe* cqe) {
     uint64_t ctx_idx = io_uring_cqe_get_data64(cqe);
     knet::operate_context ctx{};
     auto it = ctxs_.find(ctx_idx);
@@ -269,7 +297,14 @@ class eventloop {
       ctx = std::move(it->second);
       ctxs_.erase(ctx_idx);
     }
-    if (ctx.done) ctx.done(cqe->res, cqe->flags);
+    if (!ctx.done) return {};
+
+    try {
+      ctx.done(cqe->res, cqe->flags);
+    } catch (...) {
+      return std::current_exception();
+    }
+    return {};
   }
 
   int submit_sqes() {
