@@ -96,26 +96,27 @@ class eventloop {
         int ret = io_uring_submit_and_wait_timeout(&ring_, &dummy_sqe, wait_nr,
                                                    &timeout, nullptr);
         if (ret < 0) {
-          if (ret == -ETIME || ret == -EINTR || ret == -EAGAIN) continue;
-          throw std::system_error(-ret, std::generic_category());
+          if (ret != -ETIME && ret != -EINTR && ret != -EAGAIN) {
+            throw std::system_error(-ret, std::generic_category());
+          }
         } else {
           // `ret` is the number of submmited submission queue entires
-        }
 
-        // to conduct a batch of completion queue entires
-        unsigned count = 0;
-        struct io_uring_cqe* cqe;
-        struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
-        while (io_uring_cqe_iter_next(&it, &cqe)) {
-          if (auto dispatch_error = dispatch(cqe)) {
-            if (!error) error = std::move(dispatch_error);
-            stop_.store(true, std::memory_order_release);
+          // to conduct a batch of completion queue entires
+          unsigned count = 0;
+          struct io_uring_cqe* cqe;
+          struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
+          while (io_uring_cqe_iter_next(&it, &cqe)) {
+            if (auto dispatch_error = dispatch(cqe)) {
+              if (!error) error = std::move(dispatch_error);
+              stop_.store(true, std::memory_order_release);
+            }
+            count += 1;
           }
-          count += 1;
-        }
-        if (count > 0) io_uring_cq_advance(&ring_, count);
+          if (count > 0) io_uring_cq_advance(&ring_, count);
 
-        if (error) break;
+          if (error) break;
+        }
 
         // to conduct pendings
         calling_pendings_.store(true, std::memory_order_acquire);
@@ -167,7 +168,8 @@ class eventloop {
       std::lock_guard<std::mutex> guard(pendings_mutex_);
       pendings_.push_back(std::move(cb));
     }
-    if (!thread_check() || calling_pendings_) {
+    if (!thread_check() || calling_pendings_ ||
+        stop_.load(std::memory_order_acquire)) {
       wakeup();
     }
   }
