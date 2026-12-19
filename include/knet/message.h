@@ -80,7 +80,7 @@ class control_message {
    *
    * @return Pointer to the payload value owned by this object.
    */
-  inline const T* data() const noexcept { return &data_; }
+  const T* data() const noexcept { return &data_; }
 
  private:
   /// Payload value to copy into `CMSG_DATA()`.

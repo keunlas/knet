@@ -110,7 +110,7 @@ class socket {
    * @return The socket file descriptor, or `-1` if the socket was moved from
    *         or has no open descriptor.
    */
-  inline int fd() const noexcept { return sock_fd_; }
+  int fd() const noexcept { return sock_fd_; }
 
   /**
    * @brief Bind the socket to a local endpoint.
@@ -121,7 +121,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code bind(const knet::endpoint& endpoint) {
+  std::error_code bind(const knet::endpoint& endpoint) {
     int rc = ::bind(sock_fd_, endpoint.addr(), endpoint.socklen());
     if (rc < 0) {
       return std::make_error_code(static_cast<std::errc>(errno));
@@ -137,7 +137,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code listen() {
+  std::error_code listen() {
     int rc = ::listen(sock_fd_, SOMAXCONN);
     if (rc < 0) {
       return std::make_error_code(static_cast<std::errc>(errno));
@@ -158,7 +158,7 @@ class socket {
    *         current `errno` as a `std::error_code` on failure. The caller
    *         owns the returned descriptor.
    */
-  inline std::expected<int, std::error_code> accept(
+  std::expected<int, std::error_code> accept(
       int accept_flags = 0, knet::endpoint* peer_endpoint = nullptr) {
     struct sockaddr_storage ss{};
     socklen_t ss_len{sizeof(sockaddr_storage)};
@@ -187,7 +187,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code connect(const knet::endpoint& endpoint) {
+  std::error_code connect(const knet::endpoint& endpoint) {
     int rc = ::connect(sock_fd_, endpoint.addr(), endpoint.socklen());
     if (rc < 0) {
       return std::make_error_code(static_cast<std::errc>(errno));
@@ -212,8 +212,8 @@ class socket {
    *         return value is the real datagram length even when it exceeds
    *         `len`.
    */
-  inline std::expected<ssize_t, std::error_code> recv(void* buf, size_t len,
-                                                      int msg_flags = 0) {
+  std::expected<ssize_t, std::error_code> recv(void* buf, size_t len,
+                                               int msg_flags = 0) {
     ssize_t ret = ::recv(sock_fd_, buf, len, msg_flags);
     if (ret < 0) {
       return std::unexpected(
@@ -238,8 +238,8 @@ class socket {
    * @return Number of bytes received on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::expected<ssize_t, std::error_code> recv_all(void* buf, size_t len,
-                                                          int msg_flags = 0) {
+  std::expected<ssize_t, std::error_code> recv_all(void* buf, size_t len,
+                                                   int msg_flags = 0) {
     return this->recv(buf, len, MSG_WAITALL | msg_flags);
   }
 
@@ -267,8 +267,8 @@ class socket {
    *         socket, this is the real datagram length rather than the number
    *         of bytes copied.
    */
-  inline std::expected<ssize_t, std::error_code> peek(void* buf, size_t len,
-                                                      int msg_flags = 0) {
+  std::expected<ssize_t, std::error_code> peek(void* buf, size_t len,
+                                               int msg_flags = 0) {
     return this->recv(buf, len, MSG_PEEK | msg_flags);
   }
 
@@ -287,9 +287,8 @@ class socket {
    *         return value may be fewer than `len`; on datagram sockets (e.g.,
    *         UDP), the send is atomic and the return value is `len`.
    */
-  inline std::expected<ssize_t, std::error_code> send(const void* buf,
-                                                      size_t len,
-                                                      int msg_flags = 0) {
+  std::expected<ssize_t, std::error_code> send(const void* buf, size_t len,
+                                               int msg_flags = 0) {
     ssize_t ret = ::send(sock_fd_, buf, len, MSG_NOSIGNAL | msg_flags);
     if (ret < 0) {
       return std::unexpected(
@@ -313,7 +312,7 @@ class socket {
    * @return Total number of bytes sent on success, or the non-transient error
    *         reported by the failed `send()` call.
    */
-  inline std::expected<ssize_t, std::error_code> send_all(
+  std::expected<ssize_t, std::error_code> send_all(
       const void* buf, size_t len, int msg_flags = 0,
       size_t* sended_len = nullptr) {
     const auto* data = static_cast<const char*>(buf);
@@ -348,7 +347,7 @@ class socket {
    *         socket, the return value is the real datagram length even when it
    *         exceeds `len`.
    */
-  inline std::expected<ssize_t, std::error_code> recvfrom(
+  std::expected<ssize_t, std::error_code> recvfrom(
       void* buf, size_t len, knet::endpoint* peer_endpoint, int msg_flags = 0) {
     struct sockaddr_storage ss{};
     socklen_t ss_len{sizeof(sockaddr_storage)};
@@ -384,7 +383,7 @@ class socket {
    *         socket, this is the real datagram length rather than the number
    *         of bytes copied.
    */
-  inline std::expected<ssize_t, std::error_code> peekfrom(
+  std::expected<ssize_t, std::error_code> peekfrom(
       void* buf, size_t len, knet::endpoint* peer_endpoint, int msg_flags = 0) {
     return this->recvfrom(buf, len, peer_endpoint, MSG_PEEK | msg_flags);
   }
@@ -408,9 +407,9 @@ class socket {
    *         (e.g., TCP), `endpoint` is ignored and fewer than `len` bytes may
    *         be sent, as with `send()`.
    */
-  inline std::expected<ssize_t, std::error_code> sendto(
-      const void* buf, size_t len, const knet::endpoint& endpoint,
-      int msg_flags = 0) {
+  std::expected<ssize_t, std::error_code> sendto(const void* buf, size_t len,
+                                                 const knet::endpoint& endpoint,
+                                                 int msg_flags = 0) {
     ssize_t ret = ::sendto(sock_fd_, buf, len, MSG_NOSIGNAL | msg_flags,
                            endpoint.addr(), endpoint.socklen());
     if (ret < 0) {
@@ -447,8 +446,8 @@ class socket {
    *         truncated, the call succeeds and sets `MSG_CTRUNC` in the header's
    *         `msg_flags`.
    */
-  inline std::expected<ssize_t, std::error_code> recvmsg(
-      knet::message_header& header, int msg_flags = 0) {
+  std::expected<ssize_t, std::error_code> recvmsg(knet::message_header& header,
+                                                  int msg_flags = 0) {
     ssize_t ret = ::recvmsg(sock_fd_, header.msghdr(), msg_flags);
     if (ret < 0) {
       return std::unexpected(
@@ -483,7 +482,7 @@ class socket {
    *         of a stream connection has closed, `EPIPE` is returned without
    *         raising `SIGPIPE`.
    */
-  inline std::expected<ssize_t, std::error_code> sendmsg(
+  std::expected<ssize_t, std::error_code> sendmsg(
       const knet::message_header& header, int msg_flags = 0) {
     ssize_t ret =
         ::sendmsg(sock_fd_, header.msghdr(), MSG_NOSIGNAL | msg_flags);
@@ -514,7 +513,7 @@ class socket {
    *         socket, `ENOTCONN` if the socket is not connected, or `EINVAL` for
    *         an invalid `how`).
    */
-  inline std::error_code shutdown(int how) {
+  std::error_code shutdown(int how) {
     int rc = ::shutdown(sock_fd_, how);
     if (rc < 0) {
       return std::make_error_code(static_cast<std::errc>(errno));
@@ -531,7 +530,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code shutdown_read() { return this->shutdown(SHUT_RD); }
+  std::error_code shutdown_read() { return this->shutdown(SHUT_RD); }
 
   /**
    * @brief Shut down the send side of the connection.
@@ -543,7 +542,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code shutdown_write() { return this->shutdown(SHUT_WR); }
+  std::error_code shutdown_write() { return this->shutdown(SHUT_WR); }
 
   /**
    * @brief Shut down both send and receive sides of the connection.
@@ -553,7 +552,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code shutdown_both() { return this->shutdown(SHUT_RDWR); }
+  std::error_code shutdown_both() { return this->shutdown(SHUT_RDWR); }
 
   /**
    * @brief Get the local endpoint associated with the socket.
@@ -563,7 +562,7 @@ class socket {
    * @return The local endpoint on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::expected<knet::endpoint, std::error_code> local_endpoint() const {
+  std::expected<knet::endpoint, std::error_code> local_endpoint() const {
     struct sockaddr_storage ss{};
     socklen_t len = sizeof(ss);
     if (::getsockname(sock_fd_, (struct sockaddr*)&ss, &len) < 0) {
@@ -580,7 +579,7 @@ class socket {
    * @return The peer endpoint on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::expected<knet::endpoint, std::error_code> peer_endpoint() const {
+  std::expected<knet::endpoint, std::error_code> peer_endpoint() const {
     struct sockaddr_storage ss{};
     socklen_t len = sizeof(ss);
     if (::getpeername(sock_fd_, (struct sockaddr*)&ss, &len) < 0) {
@@ -601,7 +600,7 @@ class socket {
    *         `::getsockopt()` failed) or the pending socket error as a
    *         `std::error_code`.
    */
-  inline std::error_code error() {
+  std::error_code error() {
     int err;
     socklen_t err_len = sizeof(err);
     if (::getsockopt(sock_fd_, SOL_SOCKET, SO_ERROR, &err, &err_len) < 0) {
@@ -618,7 +617,7 @@ class socket {
    * @return The socket type (e.g., `SOCK_STREAM` or `SOCK_DGRAM`) on success,
    *         or the current `errno` as a `std::error_code` on failure.
    */
-  inline std::expected<int, std::error_code> type() const {
+  std::expected<int, std::error_code> type() const {
     int type;
     socklen_t type_len = sizeof(type);
     if (::getsockopt(sock_fd_, SOL_SOCKET, SO_TYPE, &type, &type_len) < 0) {
@@ -635,7 +634,7 @@ class socket {
    * @return `true` if the socket is accepting connections, `false` otherwise,
    *         or the current `errno` as a `std::error_code` on failure.
    */
-  inline std::expected<bool, std::error_code> acceptconn() const {
+  std::expected<bool, std::error_code> acceptconn() const {
     int is_listening;
     socklen_t is_listening_len = sizeof(is_listening);
     if (::getsockopt(sock_fd_, SOL_SOCKET, SO_ACCEPTCONN, &is_listening,
@@ -654,7 +653,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code reuseaddr(bool enable) {
+  std::error_code reuseaddr(bool enable) {
     const int on = enable ? 1 : 0;
     if (::setsockopt(sock_fd_, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0) {
       return std::error_code(errno, std::generic_category());
@@ -671,7 +670,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code reuseport(bool enable) {
+  std::error_code reuseport(bool enable) {
     const int on = enable ? 1 : 0;
     if (::setsockopt(sock_fd_, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) < 0) {
       return std::error_code(errno, std::generic_category());
@@ -689,7 +688,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code recvtimeout(long tv_sec, long tv_usec) {
+  std::error_code recvtimeout(long tv_sec, long tv_usec) {
     struct timeval tv = {.tv_sec = tv_sec, .tv_usec = tv_usec};
     if (::setsockopt(sock_fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
       return std::error_code(errno, std::generic_category());
@@ -707,7 +706,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code sendtimeout(long tv_sec, long tv_usec) {
+  std::error_code sendtimeout(long tv_sec, long tv_usec) {
     struct timeval tv = {.tv_sec = tv_sec, .tv_usec = tv_usec};
     if (::setsockopt(sock_fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
       return std::error_code(errno, std::generic_category());
@@ -726,7 +725,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code tcp_user_timeout(unsigned int time_ms) {
+  std::error_code tcp_user_timeout(unsigned int time_ms) {
     if (::setsockopt(sock_fd_, SOL_TCP, TCP_USER_TIMEOUT, &time_ms,
                      sizeof(time_ms)) < 0) {
       return std::error_code(errno, std::generic_category());
@@ -743,7 +742,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code tcp_nodelay(bool enable) {
+  std::error_code tcp_nodelay(bool enable) {
     const int on = enable ? 1 : 0;
     if (::setsockopt(sock_fd_, SOL_TCP, TCP_NODELAY, &on, sizeof(on)) < 0) {
       return std::error_code(errno, std::generic_category());
@@ -766,8 +765,8 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  inline std::error_code tcp_keepalive(bool enable, int keepidle, int keepintvl,
-                                       int keepcnt) {
+  std::error_code tcp_keepalive(bool enable, int keepidle, int keepintvl,
+                                int keepcnt) {
     const int on = enable ? 1 : 0;
 
     if (::setsockopt(sock_fd_, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) < 0) {
@@ -802,7 +801,7 @@ class socket {
    * @param sock_fd File descriptor to adopt, or `-1` to leave the socket
    *        without an open descriptor.
    */
-  inline void reset(int sock_fd = -1) noexcept {
+  void reset(int sock_fd = -1) noexcept {
     if (sock_fd_ >= 0) {
       ::close(sock_fd_);
     }

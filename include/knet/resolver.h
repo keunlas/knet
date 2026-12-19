@@ -30,7 +30,7 @@ class resolver {
    * @param socktype Socket type, defaults to `SOCK_STREAM`.
    * @return Resolved endpoints on success, or the `getaddrinfo()` error code.
    */
-  inline static std::expected<std::vector<endpoint>, std::error_code>
+  static std::expected<std::vector<endpoint>, std::error_code>
   resolve_for_connect(std::string_view host, std::string_view port,
                       sa_family_t family, int socktype = SOCK_STREAM) {
     struct addrinfo hints{};
@@ -56,9 +56,9 @@ class resolver {
    * @param socktype Socket type, defaults to `SOCK_STREAM`.
    * @return Resolved endpoints on success, or the `getaddrinfo()` error code.
    */
-  inline static std::expected<std::vector<endpoint>, std::error_code>
-  resolve_for_bind(std::string_view local_host, std::string_view port,
-                   sa_family_t family, int socktype = SOCK_STREAM) {
+  static std::expected<std::vector<endpoint>, std::error_code> resolve_for_bind(
+      std::string_view local_host, std::string_view port, sa_family_t family,
+      int socktype = SOCK_STREAM) {
     struct addrinfo hints{};
     hints.ai_family = family;
     hints.ai_socktype = socktype;
@@ -82,9 +82,9 @@ class resolver {
    * @return Resolved endpoints on success, or the `getaddrinfo()` error code
    *         on failure.
    */
-  inline static std::expected<std::vector<endpoint>, std::error_code>
-  resolve_base(std::string_view name, std::string_view service,
-               const struct addrinfo& hints) {
+  static std::expected<std::vector<endpoint>, std::error_code> resolve_base(
+      std::string_view name, std::string_view service,
+      const struct addrinfo& hints) {
     std::string name_buf;
     const char* name_ptr = nullptr;
     if (name.data() != nullptr) {

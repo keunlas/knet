@@ -90,7 +90,7 @@ class endpoint {
    *
    * @return Pointer to the stored socket address.
    */
-  inline const struct sockaddr* addr() const noexcept {
+  const struct sockaddr* addr() const noexcept {
     return reinterpret_cast<const struct sockaddr*>(&ss_);
   }
 
@@ -99,7 +99,7 @@ class endpoint {
    *
    * @return Pointer to the stored socket address.
    */
-  inline struct sockaddr* addr() noexcept {
+  struct sockaddr* addr() noexcept {
     return reinterpret_cast<struct sockaddr*>(&ss_);
   }
 
@@ -108,7 +108,7 @@ class endpoint {
    *
    * @return Address family (e.g., `AF_INET` or `AF_INET6`).
    */
-  inline sa_family_t family() const noexcept { return ss_.ss_family; }
+  sa_family_t family() const noexcept { return ss_.ss_family; }
 
   /**
    * @brief Get the socket address length in bytes.
@@ -118,7 +118,7 @@ class endpoint {
    *         for the pointer-and-length constructor, or
    *         `sizeof(sockaddr_storage)` for a default-constructed endpoint.
    */
-  inline socklen_t socklen() const noexcept { return ss_len_; }
+  socklen_t socklen() const noexcept { return ss_len_; }
 
   /**
    * @brief Format the endpoint as a human-readable string.
@@ -133,7 +133,7 @@ class endpoint {
    *
    * @return String representation of the endpoint.
    */
-  inline std::string to_string() const {
+  std::string to_string() const {
     // AF_INET or AF_INET6
     if (family() == AF_INET || family() == AF_INET6) {
       char host[NI_MAXHOST]{}, service[NI_MAXSERV]{};
@@ -192,7 +192,7 @@ class endpoint {
    *         IPv4 address; or the current `errno` in the generic category if
    *         `inet_pton()` fails.
    */
-  static inline std::expected<knet::endpoint, std::error_code> in4(
+  static std::expected<knet::endpoint, std::error_code> in4(
       const std::string& address, std::uint16_t port) {
     struct sockaddr_in sin{.sin_family = AF_INET, .sin_port = ::htons(port)};
     const int rc = ::inet_pton(AF_INET, address.c_str(), &sin.sin_addr);
@@ -219,7 +219,7 @@ class endpoint {
    *         IPv6 address; or the current `errno` in the generic category if
    *         `inet_pton()` fails.
    */
-  static inline std::expected<knet::endpoint, std::error_code> in6(
+  static std::expected<knet::endpoint, std::error_code> in6(
       const std::string& address, std::uint16_t port) {
     struct sockaddr_in6 sin6{.sin6_family = AF_INET6,
                              .sin6_port = ::htons(port)};
@@ -254,7 +254,7 @@ class endpoint {
    *         `offsetof(sockaddr_un, sun_path) + copied_length`, plus one for
    *         the leading null byte when `is_abstract` is `true`.
    */
-  static inline std::expected<knet::endpoint, std::error_code> un(
+  static std::expected<knet::endpoint, std::error_code> un(
       const std::string& path, bool is_abstract = false) {
     struct sockaddr_un sun{.sun_family = AF_UNIX};
     constexpr std::size_t sun_path_offset =
