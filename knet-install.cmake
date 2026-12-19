@@ -1,52 +1,42 @@
-# lib/cmake/knet
-set(KNET_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/knet"
-  CACHE STRING "Install directory for knet CMake package files"
+# target knet
+install(
+  TARGETS knet EXPORT knet-targets
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT rt
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT rt
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT dev
 )
 
-# install headers
-install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/knet"
-  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-  FILES_MATCHING
-    PATTERN "*.h"
-    PATTERN "*.hpp"
+# headers include/knet
+install(
+  DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/knet
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT dev
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
 )
 
-# install targets
-install(TARGETS knet 
-  EXPORT knetTargets
-  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
-  BUNDLE  DESTINATION .
-  INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+# lib/cmake/knet/knet-targets.cmake
+install(
+  EXPORT knet-targets FILE knet-targets.cmake NAMESPACE knet::
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/knet COMPONENT dev
 )
 
-# install lib/cmake/knet/knet-targets.cmake
-install(EXPORT knetTargets
-  FILE knet-targets.cmake
-  NAMESPACE knet::
-  DESTINATION "${KNET_INSTALL_CMAKEDIR}"
-)
-
-# configure knet-config-version.cmake
+# lib/cmake/knet/knet-config-version.cmake
 write_basic_package_version_file(
-  "${CMAKE_CURRENT_BINARY_DIR}/knet-config-version.cmake"
-  VERSION "${PROJECT_VERSION}"
-  COMPATIBILITY SameMajorVersion
+  ${CMAKE_CURRENT_BINARY_DIR}/knet-config-version.cmake
+  VERSION "${PROJECT_VERSION}" COMPATIBILITY SameMajorVersion
   ARCH_INDEPENDENT
 )
-
-# configure knet-config.cmake
-configure_package_config_file(
-  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/knet-config.cmake.in"
-  "${CMAKE_CURRENT_BINARY_DIR}/knet-config.cmake"
-  INSTALL_DESTINATION "${KNET_INSTALL_CMAKEDIR}"
+install(
+  FILES ${CMAKE_CURRENT_BINARY_DIR}/knet-config-version.cmake
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/knet COMPONENT dev
 )
 
-# install lib/cmake/knet/knet-config.cmake
-# install lib/cmake/knet/knet-config-version.cmake
-install(FILES
-  "${CMAKE_CURRENT_BINARY_DIR}/knet-config.cmake"
-  "${CMAKE_CURRENT_BINARY_DIR}/knet-config-version.cmake"
-  DESTINATION "${KNET_INSTALL_CMAKEDIR}"
+# lib/cmake/knet/knet-config.cmake
+configure_package_config_file(
+  ${CMAKE_CURRENT_SOURCE_DIR}/cmake/knet-config.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/knet-config.cmake
+  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/knet
+)
+install(
+  FILES ${CMAKE_CURRENT_BINARY_DIR}/knet-config.cmake
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/knet COMPONENT dev
 )

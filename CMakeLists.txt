@@ -15,7 +15,6 @@ target_include_directories(knet INTERFACE
 
 # Build tests
 option(${PROJECT_NAME}_BUILD_TESTING "Build tests" OFF)
-
 if(${PROJECT_NAME}_BUILD_TESTING)
   enable_testing()
   add_subdirectory(test)
@@ -23,7 +22,6 @@ endif()
 
 # Build examples
 option(${PROJECT_NAME}_BUILD_EXAMPLES "Build examples" OFF)
-
 if(${PROJECT_NAME}_BUILD_EXAMPLES)
   add_subdirectory(example)
 endif()
