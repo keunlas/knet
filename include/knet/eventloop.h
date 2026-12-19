@@ -43,6 +43,7 @@ class eventloop {
         qd_, &ring_,
         IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | flags_);
     if (ret < 0) {
+      ::close(wakefd_);
       throw std::system_error(-ret, std::system_category(),
                               "io_uring_queue_init");
     }
@@ -315,9 +316,7 @@ class eventloop {
     return ret;
   }
 
-  bool has_pending_ctxs() {
-    return !ctxs_.empty();
-  }
+  bool has_pending_ctxs() { return !ctxs_.empty(); }
 
   static eventloop*& this_thread_loop() {
     static thread_local eventloop* t_loop{nullptr};
