@@ -26,6 +26,10 @@
           "type": "BOOL",
           "value": "ON"
         },
+        "CMAKE_FIND_DEBUG_MODE": {
+          "type": "BOOL",
+          "value": "ON"
+        },
         "knet_BUILD_TESTING": {
           "type": "BOOL",
           "value": "ON"
