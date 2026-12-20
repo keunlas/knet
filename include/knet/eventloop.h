@@ -10,7 +10,6 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <exception>
 #include <expected>
 #include <functional>
@@ -103,11 +102,11 @@ class eventloop {
       init_wakeup();
 
       const unsigned int wait_nr{1};
-      struct io_uring_cqe* dummy_sqe{nullptr};
+      struct io_uring_cqe* dummy_cqe{nullptr};
       struct __kernel_timespec timeout{.tv_sec = 8, .tv_nsec = 0};
       while (!stop_requested_.load(std::memory_order_acquire)) {
         // to submit and wait
-        int ret = io_uring_submit_and_wait_timeout(&ring_, &dummy_sqe, wait_nr,
+        int ret = io_uring_submit_and_wait_timeout(&ring_, &dummy_cqe, wait_nr,
                                                    &timeout, nullptr);
         if (ret < 0) {
           if (ret != -ETIME && ret != -EINTR && ret != -EAGAIN) {
@@ -220,18 +219,6 @@ class eventloop {
     return sqe;
   }
 
-  void wakeup() {
-    const eventfd_t one = 1;
-    int ret;
-    do {
-      ret = ::eventfd_write(wakefd_, one);
-    } while (ret < 0 && errno == EINTR);
-
-    if (ret < 0 && errno != EAGAIN) {
-      throw std::system_error(errno, std::system_category(), "eventfd_write");
-    }
-  }
-
   uint64_t attach(struct io_uring_sqe* sqe,
                   std::function<void(int res, unsigned flags)> done) {
     require_owner_thread("eventloop::attach called from non-owner thread");
@@ -298,11 +285,19 @@ class eventloop {
                                   "io_uring timeout");
         });
 
-    if (calling_pendings_ || !running_.load(std::memory_order_acquire)) {
-      wakeup();
-    }
-
     return ctx_idx;
+  }
+
+  void wakeup() {
+    const eventfd_t one = 1;
+    int ret;
+    do {
+      ret = ::eventfd_write(wakefd_, one);
+    } while (ret < 0 && errno == EINTR);
+
+    if (ret < 0 && errno != EAGAIN) {
+      throw std::system_error(errno, std::system_category(), "eventfd_write");
+    }
   }
 
   void init_wakeup() {
@@ -310,12 +305,20 @@ class eventloop {
     if (!sqe) return;
     io_uring_prep_read(sqe, wakefd_, &wakebuf_, sizeof(wakebuf_), 0);
     attach(sqe, [this](int res, unsigned /* flags */) {
-      if (res == -1) {
-        ::perror("wakeup");
-      } else if (res < 0) {
-        errno = -res;
-        ::perror("wakeup res");
-      } else {
+      // CQE errors are encoded as -errno, not via the errno variable.
+      if (res == -ECANCELED) {
+        if (!stop_requested_.load(std::memory_order_acquire)) {
+          init_wakeup();
+        }
+        return;
+      }
+
+      if (res < 0 && res != -EINTR && res != -EAGAIN) {
+        throw std::system_error(-res, std::generic_category(),
+                                "io_uring wakeup read");
+      }
+
+      if (!stop_requested_.load(std::memory_order_acquire)) {
         init_wakeup();
       }
     });
