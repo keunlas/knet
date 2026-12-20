@@ -159,6 +159,31 @@ void test_stop_before_run_consumes_stop_request() {
   assert(ran_on_next_run);
 }
 
+void test_running_and_stop_requested_queries() {
+  knet::eventloop loop;
+  assert(!loop.is_running());
+  assert(!loop.is_stop_requested());
+
+  bool active_before_stop = false;
+  loop.queue_in_loop([&] {
+    active_before_stop = loop.is_running() && !loop.is_stop_requested();
+    loop.stop();
+  });
+
+  loop.run();
+  assert(active_before_stop);
+  assert(!loop.is_running());
+  assert(!loop.is_stop_requested());
+
+  loop.stop();
+  assert(!loop.is_running());
+  assert(loop.is_stop_requested());
+
+  loop.run();
+  assert(!loop.is_running());
+  assert(!loop.is_stop_requested());
+}
+
 void test_stop_from_other_thread_wakes_loop() {
   knet::eventloop loop;
   std::promise<void> entered_loop;
@@ -1069,6 +1094,7 @@ int main() {
   test_thread_ownership_is_enforced();
   test_duplicate_run_is_rejected();
   test_stop_before_run_consumes_stop_request();
+  test_running_and_stop_requested_queries();
   test_stop_from_other_thread_wakes_loop();
   test_queue_in_loop_preserves_fifo_order();
   test_queue_in_loop_from_callback_requeues();

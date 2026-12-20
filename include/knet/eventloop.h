@@ -464,7 +464,7 @@ class eventloop {
    * @return `true` while `run()` is active, `false` otherwise.
    */
   bool is_running() const noexcept {
-    return running_.load(std::memory_order_acq_rel);
+    return running_.load(std::memory_order_acquire);
   }
 
   /**
@@ -478,7 +478,7 @@ class eventloop {
    * @note The returned value is a point-in-time snapshot.
    */
   bool is_stop_requested() const noexcept {
-    return stop_requested_.load(std::memory_order_acq_rel);
+    return stop_requested_.load(std::memory_order_acquire);
   }
 
   /**
