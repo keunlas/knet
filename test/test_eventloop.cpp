@@ -461,6 +461,181 @@ void test_run_after_supports_zero_delay() {
   assert(fired);
 }
 
+void test_run_at_fires_once() {
+  knet::eventloop loop;
+  int fired = 0;
+  bool callback_on_owner = false;
+  bool scheduled = false;
+  std::uint64_t first_id = 0;
+  std::uint64_t stopper_id = 0;
+  std::chrono::steady_clock::time_point first_deadline{};
+  std::chrono::steady_clock::time_point fired_at{};
+
+  loop.queue_in_loop([&] {
+    const auto now = std::chrono::steady_clock::now();
+    first_deadline = now + 40ms;
+    auto first = loop.run_at(first_deadline, [&] {
+      fired_at = std::chrono::steady_clock::now();
+      ++fired;
+      callback_on_owner = loop.thread_check();
+    });
+    auto stopper = loop.run_at(now + 100ms, [&] { loop.stop(); });
+    assert(first.has_value());
+    assert(stopper.has_value());
+    first_id = *first;
+    stopper_id = *stopper;
+    scheduled = true;
+  });
+
+  const auto start = std::chrono::steady_clock::now();
+  loop.run();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+
+  assert(scheduled);
+  assert(first_id != stopper_id);
+  assert(callback_on_owner);
+  assert(fired == 1);
+  assert(fired_at >= first_deadline);
+  assert(elapsed < kWakeupBudget);
+}
+
+void test_run_at_past_deadline_fires_immediately() {
+  knet::eventloop loop;
+  bool scheduled = false;
+  bool fired = false;
+
+  loop.queue_in_loop([&] {
+    auto result = loop.run_at(std::chrono::steady_clock::time_point{}, [&] {
+      fired = true;
+      loop.stop();
+    });
+    scheduled = result.has_value();
+  });
+
+  const auto start = std::chrono::steady_clock::now();
+  loop.run();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+
+  assert(scheduled);
+  assert(fired);
+  assert(elapsed < 1s);
+}
+
+void test_run_at_deadline_is_absolute() {
+  knet::eventloop loop;
+  std::vector<int> order;
+  bool scheduled = false;
+
+  loop.queue_in_loop([&] {
+    const auto now = std::chrono::steady_clock::now();
+    auto at = loop.run_at(now + 50ms, [&] { order.push_back(1); });
+    auto after = loop.run_after(0.02, [&] {
+      order.push_back(2);
+      loop.stop();
+    });
+    assert(at.has_value());
+    assert(after.has_value());
+    scheduled = true;
+
+    // Submission happens after this callback returns. By then the absolute
+    // deadline is already overdue, so run_at must beat the 20ms relative
+    // timer instead of firing 50ms after submission.
+    std::this_thread::sleep_for(100ms);
+  });
+
+  const auto start = std::chrono::steady_clock::now();
+  loop.run();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+
+  assert(scheduled);
+  assert((order == std::vector<int>{1, 2}));
+  assert(elapsed < kWakeupBudget);
+}
+
+void test_run_at_rejects_negative_deadline() {
+  knet::eventloop loop;
+  const auto invalid = std::make_error_code(std::errc::invalid_argument);
+  bool checked = false;
+
+  loop.queue_in_loop([&] {
+    auto result =
+        loop.run_at(std::chrono::steady_clock::time_point::min(), [] {});
+    checked = !result && result.error() == invalid;
+    loop.stop();
+  });
+
+  loop.run();
+  assert(checked);
+}
+
+void test_run_at_system_clock_fires_once() {
+  knet::eventloop loop;
+  int fired = 0;
+  bool callback_on_owner = false;
+  bool scheduled = false;
+  std::chrono::system_clock::time_point deadline{};
+  std::chrono::system_clock::time_point fired_at{};
+
+  loop.queue_in_loop([&] {
+    deadline = std::chrono::system_clock::now() + 40ms;
+    auto timer = loop.run_at(deadline, [&] {
+      fired_at = std::chrono::system_clock::now();
+      ++fired;
+      callback_on_owner = loop.thread_check();
+    });
+    auto stopper = loop.run_after(0.12, [&] { loop.stop(); });
+    scheduled = timer.has_value() && stopper.has_value();
+  });
+
+  const auto start = std::chrono::steady_clock::now();
+  loop.run();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+
+  assert(scheduled);
+  assert(callback_on_owner);
+  assert(fired == 1);
+  assert(fired_at + 10ms >= deadline);
+  assert(elapsed < kWakeupBudget);
+}
+
+void test_run_at_system_clock_past_deadline_fires_immediately() {
+  knet::eventloop loop;
+  bool scheduled = false;
+  bool fired = false;
+
+  loop.queue_in_loop([&] {
+    auto result = loop.run_at(std::chrono::system_clock::time_point{}, [&] {
+      fired = true;
+      loop.stop();
+    });
+    scheduled = result.has_value();
+  });
+
+  const auto start = std::chrono::steady_clock::now();
+  loop.run();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+
+  assert(scheduled);
+  assert(fired);
+  assert(elapsed < 1s);
+}
+
+void test_run_at_system_clock_rejects_negative_deadline() {
+  knet::eventloop loop;
+  const auto invalid = std::make_error_code(std::errc::invalid_argument);
+  bool checked = false;
+
+  loop.queue_in_loop([&] {
+    auto result =
+        loop.run_at(std::chrono::system_clock::time_point::min(), [] {});
+    checked = !result && result.error() == invalid;
+    loop.stop();
+  });
+
+  loop.run();
+  assert(checked);
+}
+
 void test_stop_cancels_pending_timers_and_loop_can_restart() {
   knet::eventloop loop;
   const auto not_permitted =
@@ -475,10 +650,17 @@ void test_stop_cancels_pending_timers_and_loop_can_restart() {
       loop.stop();
 
       auto after_stop = loop.run_after(0.01, [] {});
+      auto at_after_stop =
+          loop.run_at(std::chrono::steady_clock::now() + 1s, [] {});
+      auto system_at_after_stop =
+          loop.run_at(std::chrono::system_clock::now() + 1s, [] {});
       auto every_after_stop = loop.run_every(0.01, [] {});
       rejected_after_stop =
           !after_stop && after_stop.error() == not_permitted &&
-          !every_after_stop && every_after_stop.error() == not_permitted;
+          !at_after_stop && at_after_stop.error() == not_permitted &&
+          !system_at_after_stop &&
+          system_at_after_stop.error() == not_permitted && !every_after_stop &&
+          every_after_stop.error() == not_permitted;
     });
     scheduled = delayed.has_value() && stopper.has_value();
   });
@@ -512,6 +694,32 @@ void test_cancel_run_after_keeps_loop_running() {
     loop.cancel_operation(*canceled);
 
     auto followup = loop.run_after(0.15, [&] {
+      ++followup_fired;
+      loop.stop();
+    });
+    scheduled = followup.has_value();
+  });
+
+  loop.run();
+
+  assert(scheduled);
+  assert(canceled_fired == 0);
+  assert(followup_fired == 1);
+}
+
+void test_cancel_run_at_keeps_loop_running() {
+  knet::eventloop loop;
+  int canceled_fired = 0;
+  int followup_fired = 0;
+  bool scheduled = false;
+
+  loop.queue_in_loop([&] {
+    auto canceled = loop.run_at(std::chrono::steady_clock::now() + 100ms,
+                                [&] { ++canceled_fired; });
+    assert(canceled.has_value());
+    loop.cancel_operation(*canceled);
+
+    auto followup = loop.run_after(0.2, [&] {
       ++followup_fired;
       loop.stop();
     });
@@ -723,6 +931,15 @@ void test_timer_scheduling_requires_running_loop() {
   assert(!delayed);
   assert(delayed.error() == not_permitted);
 
+  const auto at = loop.run_at(std::chrono::steady_clock::now() + 1s, [] {});
+  assert(!at);
+  assert(at.error() == not_permitted);
+
+  const auto system_at =
+      loop.run_at(std::chrono::system_clock::now() + 1s, [] {});
+  assert(!system_at);
+  assert(system_at.error() == not_permitted);
+
   const auto periodic = loop.run_every(0.01, [] {});
   assert(!periodic);
   assert(periodic.error() == not_permitted);
@@ -733,11 +950,20 @@ void test_timer_scheduling_requires_owner_thread() {
   const auto not_permitted =
       std::make_error_code(std::errc::operation_not_permitted);
   bool delayed_rejected = false;
+  bool at_rejected = false;
+  bool system_at_rejected = false;
   bool periodic_rejected = false;
 
   std::thread worker([&] {
     const auto delayed = loop.run_after(0.1, [] {});
     delayed_rejected = !delayed && delayed.error() == not_permitted;
+
+    const auto at = loop.run_at(std::chrono::steady_clock::now() + 1s, [] {});
+    at_rejected = !at && at.error() == not_permitted;
+
+    const auto system_at =
+        loop.run_at(std::chrono::system_clock::now() + 1s, [] {});
+    system_at_rejected = !system_at && system_at.error() == not_permitted;
 
     const auto periodic = loop.run_every(0.1, [] {});
     periodic_rejected = !periodic && periodic.error() == not_permitted;
@@ -745,6 +971,8 @@ void test_timer_scheduling_requires_owner_thread() {
   worker.join();
 
   assert(delayed_rejected);
+  assert(at_rejected);
+  assert(system_at_rejected);
   assert(periodic_rejected);
 }
 
@@ -852,8 +1080,16 @@ int main() {
   test_run_after_from_pending_callback_fires_promptly();
   test_timeout_countdown_starts_on_submission();
   test_run_after_supports_zero_delay();
+  test_run_at_fires_once();
+  test_run_at_past_deadline_fires_immediately();
+  test_run_at_deadline_is_absolute();
+  test_run_at_rejects_negative_deadline();
+  test_run_at_system_clock_fires_once();
+  test_run_at_system_clock_past_deadline_fires_immediately();
+  test_run_at_system_clock_rejects_negative_deadline();
   test_stop_cancels_pending_timers_and_loop_can_restart();
   test_cancel_run_after_keeps_loop_running();
+  test_cancel_run_at_keeps_loop_running();
   test_run_every_repeats_and_stops_cleanly();
   test_cancel_run_every_before_first_tick();
   test_cancel_run_every_after_first_tick();
