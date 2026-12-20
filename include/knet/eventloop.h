@@ -8,10 +8,13 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <expected>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -178,6 +181,25 @@ class eventloop {
     }
   }
 
+  std::expected<uint64_t, std::error_code> run_after(double delay_sec,
+                                                     std::function<void()> cb) {
+    return schedule_timeout(delay_sec, 1, false, std::move(cb));
+  }
+
+  std::expected<uint64_t, std::error_code> run_every(double intvl_sec,
+                                                     std::function<void()> cb) {
+    return schedule_timeout(intvl_sec, 0, true, std::move(cb));
+  }
+
+  void cancel_operation(uint64_t ctx_idx) {
+    queue_in_loop([this, ctx_idx]() {
+      struct io_uring_sqe* sqe = get_sqe();
+      if (!sqe) return;
+      io_uring_prep_cancel64(sqe, ctx_idx, IORING_ASYNC_CANCEL_USERDATA);
+      attach(sqe, std::function<void(int, unsigned)>{});
+    });
+  }
+
   struct io_uring_sqe* get_sqe() {
     require_owner_thread("eventloop::get_sqe called from non-owner thread");
     if (!running_.load(std::memory_order_acquire) ||
@@ -229,6 +251,57 @@ class eventloop {
   void thread_assert() { assert(check_this_thread_loop()); }
 
  private:
+  std::expected<uint64_t, std::error_code> schedule_timeout(
+      double seconds, unsigned int repeats, bool periodic,
+      std::function<void()> cb) {
+    const auto not_permitted =
+        std::make_error_code(std::errc::operation_not_permitted);
+    if (!thread_check()) return std::unexpected(not_permitted);
+
+    if (!std::isfinite(seconds) || seconds < 0.0 ||
+        (periodic && seconds == 0.0)) {
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    }
+
+    const long double timeout_ns_fp =
+        static_cast<long double>(seconds) * 1'000'000'000.0L;
+    if (timeout_ns_fp >
+        static_cast<long double>(std::numeric_limits<int64_t>::max())) {
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    }
+
+    const uint64_t timeout_ns = static_cast<uint64_t>(timeout_ns_fp);
+    if (periodic && timeout_ns == 0) {
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    }
+
+    struct io_uring_sqe* sqe = get_sqe();
+    if (!sqe) return std::unexpected(not_permitted);
+
+    io_uring_prep_timeout(
+        sqe, nullptr, repeats,
+        IORING_TIMEOUT_MULTISHOT | IORING_TIMEOUT_IMMEDIATE_ARG);
+    // IORING_TIMEOUT_IMMEDIATE_ARG interprets sqe->addr as nanoseconds.
+    sqe->addr = timeout_ns;
+
+    auto ctx_idx =
+        attach(sqe, [cb = std::move(cb)](int res, unsigned int /* flags */) {
+          if (res >= 0 || res == -ETIME) {
+            if (cb) cb();
+            return;
+          }
+          if (res == -ECANCELED) return;
+          throw std::system_error(-res, std::generic_category(),
+                                  "io_uring timeout");
+        });
+
+    if (calling_pendings_ || !running_.load(std::memory_order_acquire)) {
+      wakeup();
+    }
+
+    return ctx_idx;
+  }
+
   void init_wakeup() {
     struct io_uring_sqe* sqe = get_sqe();
     if (!sqe) return;

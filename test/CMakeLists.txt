@@ -8,6 +8,8 @@ function(knet_add_test test_name)
 endfunction()
 
 knet_add_test(test_endpoint)
+knet_add_test(test_eventloop)
+target_link_libraries(test_eventloop PRIVATE Threads::Threads)
 knet_add_test(test_gai_error)
 knet_add_test(test_resolver)
 knet_add_test(test_socket)
