@@ -183,12 +183,12 @@ class eventloop {
 
   std::expected<uint64_t, std::error_code> run_after(double delay_sec,
                                                      std::function<void()> cb) {
-    return schedule_timeout(delay_sec, 1, false, std::move(cb));
+    return schedule_timeout(delay_sec, 1, std::move(cb));
   }
 
   std::expected<uint64_t, std::error_code> run_every(double intvl_sec,
                                                      std::function<void()> cb) {
-    return schedule_timeout(intvl_sec, 0, true, std::move(cb));
+    return schedule_timeout(intvl_sec, 0, std::move(cb));
   }
 
   void cancel_operation(uint64_t ctx_idx) {
@@ -251,9 +251,12 @@ class eventloop {
   void thread_assert() { assert(check_this_thread_loop()); }
 
  private:
+  // With IORING_TIMEOUT_MULTISHOT:
+  //   repeats == 0 -> repeat indefinitely until canceled
+  //   repeats > 0  -> finish after exactly `repeats` completions
   std::expected<uint64_t, std::error_code> schedule_timeout(
-      double seconds, unsigned int repeats, bool periodic,
-      std::function<void()> cb) {
+      double seconds, unsigned int repeats, std::function<void()> cb) {
+    const bool periodic = repeats == 0;
     const auto not_permitted =
         std::make_error_code(std::errc::operation_not_permitted);
     if (!thread_check()) return std::unexpected(not_permitted);
