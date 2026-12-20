@@ -456,6 +456,32 @@ class eventloop {
   }
 
   /**
+   * @brief Check whether the event loop is currently running.
+   *
+   * This method is thread-safe. The returned value is a point-in-time
+   * snapshot and may become stale if `run()` starts or stops concurrently.
+   *
+   * @return `true` while `run()` is active, `false` otherwise.
+   */
+  bool is_running() const noexcept {
+    return running_.load(std::memory_order_acq_rel);
+  }
+
+  /**
+   * @brief Check whether a stop has been requested.
+   *
+   * This method is thread-safe. A request made while the loop is stopped
+   * remains pending until the next `run()` consumes it.
+   *
+   * @return `true` if `stop()` has requested shutdown and `run()` has not yet
+   *         cleared the request, `false` otherwise.
+   * @note The returned value is a point-in-time snapshot.
+   */
+  bool is_stop_requested() const noexcept {
+    return stop_requested_.load(std::memory_order_acq_rel);
+  }
+
+  /**
    * @brief Acquire a submission queue entry from the underlying io_uring.
    *
    * Must be called from the owner thread while the loop is running. The
