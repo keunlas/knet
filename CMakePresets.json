@@ -28,7 +28,7 @@
         },
         "CMAKE_FIND_DEBUG_MODE": {
           "type": "BOOL",
-          "value": "ON"
+          "value": "OFF"
         },
         "BUILD_TESTING": {
           "type": "BOOL",
