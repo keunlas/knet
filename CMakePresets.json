@@ -2,7 +2,7 @@
   "version": 3,
   "cmakeMinimumRequired": {
     "major": 3,
-    "minor": 21,
+    "minor": 23,
     "patch": 0
   },
   "configurePresets": [
@@ -15,7 +15,6 @@
     },
     {
       "name": "debug",
-      "description": "Debug build with tests and examples enabled.",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": {
@@ -34,7 +33,7 @@
           "type": "BOOL",
           "value": "ON"
         },
-        "BUILD_EXAMPLES": {
+        "BUILD_KNET_EXAMPLES": {
           "type": "BOOL",
           "value": "ON"
         }
@@ -42,7 +41,6 @@
     },
     {
       "name": "release",
-      "description": "Optimized release build with tests and examples disabled.",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": {
@@ -53,7 +51,7 @@
           "type": "BOOL",
           "value": "OFF"
         },
-        "BUILD_EXAMPLES": {
+        "BUILD_KNET_EXAMPLES": {
           "type": "BOOL",
           "value": "OFF"
         }

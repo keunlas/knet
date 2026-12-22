@@ -1,3 +1,2 @@
-
 add_executable(resolve resolve.cpp)
-target_link_libraries(resolve PRIVATE knet)
+target_link_libraries(resolve PRIVATE knet::knet)

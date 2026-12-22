@@ -73,7 +73,9 @@ std::string endpoint::to_string() const {
 
 std::expected<endpoint, std::error_code> endpoint::in4(
     const std::string& address, std::uint16_t port) {
-  struct sockaddr_in sin{.sin_family = AF_INET, .sin_port = ::htons(port)};
+  struct sockaddr_in sin{};
+  sin.sin_family = AF_INET;
+  sin.sin_port = ::htons(port);
   const int rc = ::inet_pton(AF_INET, address.c_str(), &sin.sin_addr);
   if (rc == 0) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
@@ -85,7 +87,9 @@ std::expected<endpoint, std::error_code> endpoint::in4(
 
 std::expected<endpoint, std::error_code> endpoint::in6(
     const std::string& address, std::uint16_t port) {
-  struct sockaddr_in6 sin6{.sin6_family = AF_INET6, .sin6_port = ::htons(port)};
+  struct sockaddr_in6 sin6{};
+  sin6.sin6_family = AF_INET6;
+  sin6.sin6_port = ::htons(port);
   const int rc = ::inet_pton(AF_INET6, address.c_str(), &sin6.sin6_addr);
   if (rc == 0) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
@@ -97,7 +101,8 @@ std::expected<endpoint, std::error_code> endpoint::in6(
 
 std::expected<endpoint, std::error_code> endpoint::un(const std::string& path,
                                                       bool is_abstract) {
-  struct sockaddr_un sun{.sun_family = AF_UNIX};
+  struct sockaddr_un sun{};
+  sun.sun_family = AF_UNIX;
   constexpr std::size_t sun_path_offset =
       offsetof(struct sockaddr_un, sun_path);
   if (path.empty()) {
