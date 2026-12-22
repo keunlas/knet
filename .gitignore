@@ -28,9 +28,9 @@
 
 !/include/**/*.h
 !/include/**/*.hpp
-!/include/**/*.c
-!/include/**/*.cc
-!/include/**/*.cpp
+!/src/**/*.c
+!/src/**/*.cc
+!/src/**/*.cpp
 
 !/test/**/*.h
 !/test/**/*.hpp

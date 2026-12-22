@@ -30,11 +30,11 @@
           "type": "BOOL",
           "value": "ON"
         },
-        "knet_BUILD_TESTING": {
+        "BUILD_TESTING": {
           "type": "BOOL",
           "value": "ON"
         },
-        "knet_BUILD_EXAMPLES": {
+        "BUILD_EXAMPLES": {
           "type": "BOOL",
           "value": "ON"
         }
@@ -49,11 +49,11 @@
           "type": "STRING",
           "value": "Release"
         },
-        "knet_BUILD_TESTING": {
+        "BUILD_TESTING": {
           "type": "BOOL",
           "value": "OFF"
         },
-        "knet_BUILD_EXAMPLES": {
+        "BUILD_EXAMPLES": {
           "type": "BOOL",
           "value": "OFF"
         }
