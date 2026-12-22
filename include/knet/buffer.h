@@ -20,6 +20,14 @@ namespace knet {
  *
  * Advancing a buffer with `operator+=` or `operator+` saturates at the end of
  * the range instead of moving past it.
+ *
+ * @note
+ * // Structure for scatter/gather I/O.
+ * struct iovec
+ *   {
+ *     void *iov_base; // Pointer to data.
+ *     size_t iov_len; // Length of data.
+ *   };
  */
 class buffer : public iovec {
  public:
@@ -28,7 +36,7 @@ class buffer : public iovec {
    *
    * An empty buffer has `iov_base == nullptr` and `iov_len == 0`.
    */
-  buffer() noexcept : iovec{nullptr, 0} {}
+  buffer() noexcept : buffer(nullptr, 0) {}
 
   /**
    * @brief Construct a buffer over an existing memory range.
@@ -37,10 +45,7 @@ class buffer : public iovec {
    *        `len` is non-zero and must remain valid while this buffer is used.
    * @param len Number of bytes in the range. Must be zero when `buf` is null.
    */
-  buffer(void* buf, size_t len) noexcept {
-    iov_base = buf;
-    iov_len = len;
-  }
+  buffer(void* buf, size_t len) noexcept : iovec{buf, len} {}
 
   /**
    * @brief Get a mutable pointer to the first unconsumed byte.
