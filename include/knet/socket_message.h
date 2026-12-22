@@ -399,9 +399,8 @@ class sockmsg_header {
    */
   sockmsg_header& operator=(sockmsg_header&& other) noexcept {
     if (this != &other) {
-      cmsgs_ = std::move(other.cmsgs_);
       hdr_ = other.hdr_;
-
+      cmsgs_ = std::move(other.cmsgs_);
       hdr_.msg_control = cmsgs_.data();
 
       other.hdr_ = {};
