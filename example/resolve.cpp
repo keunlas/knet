@@ -1,3 +1,9 @@
+/**
+ * @file resolve.cpp
+ * @brief Example program for resolving a host and optional port with
+ *        `knet::resolver`.
+ */
+
 #include <netdb.h>
 
 #include <iostream>
@@ -7,7 +13,7 @@
 
 int main(int argc, char* argv[]) {
   if (argc < 2) {
-    std::println(std::cout, "Usage: {} <addr> [<port>]", argv[0]);
+    std::println(std::cerr, "Usage: {} <addr> [<port>]", argv[0]);
     return -1;
   }
 
