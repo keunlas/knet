@@ -12,6 +12,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -26,7 +27,6 @@
 #include <type_traits>
 #include <utility>
 
-#include "knet/buffer.h"
 #include "knet/message.h"
 #include "knet/socket.h"
 
@@ -37,6 +37,9 @@ static_assert(!std::is_copy_assignable_v<knet::socket>);
 static_assert(std::is_nothrow_move_constructible_v<knet::socket>);
 static_assert(std::is_nothrow_move_assignable_v<knet::socket>);
 static_assert(noexcept(std::declval<const knet::socket&>().fd()));
+static_assert(std::is_convertible_v<iovec, knet::message_iov>);
+static_assert(std::is_convertible_v<knet::message_iov, iovec>);
+static_assert(std::is_nothrow_constructible_v<knet::message_iov, const iovec&>);
 
 sockaddr_in make_ipv4(std::string_view address, std::uint16_t port) {
   sockaddr_in sa{};
@@ -594,7 +597,7 @@ void test_stream_sendmsg_and_recvmsg() {
   auto [client, server] = make_connected_tcp_pair();
   constexpr std::string_view payload = "sendmsg-payload";
   std::string send_storage(payload);
-  knet::buffer send_buffer(send_storage.data(), send_storage.size());
+  knet::message_iov send_buffer(send_storage.data(), send_storage.size());
   knet::message_header send_header(send_buffer);
 
   const auto sent = client.sendmsg(send_header);
@@ -602,7 +605,7 @@ void test_stream_sendmsg_and_recvmsg() {
   assert(*sent == static_cast<ssize_t>(payload.size()));
 
   char recv_storage[32]{};
-  knet::buffer recv_buffer(recv_storage, sizeof(recv_storage));
+  knet::message_iov recv_buffer(recv_storage, sizeof(recv_storage));
   knet::message_header recv_header(recv_buffer);
 
   const auto received = server.recvmsg(recv_header, MSG_DONTWAIT);
@@ -619,6 +622,72 @@ void test_stream_sendmsg_and_recvmsg() {
   const auto eof = client.recvmsg(recv_header);
   assert(eof.has_value());
   assert(*eof == 0);
+}
+
+void test_message_iov_iovec_conversions() {
+  char storage[4]{};
+  const iovec raw{storage, sizeof(storage)};
+
+  knet::message_iov implicit = raw;
+  assert(implicit.iov_base == raw.iov_base);
+  assert(implicit.iov_len == raw.iov_len);
+
+  const knet::message_iov direct(raw);
+  assert(direct.iov_base == raw.iov_base);
+  assert(direct.iov_len == raw.iov_len);
+
+  const knet::message_iov cast = static_cast<knet::message_iov>(raw);
+  assert(cast.iov_base == raw.iov_base);
+  assert(cast.iov_len == raw.iov_len);
+
+  const iovec& implicit_base = implicit;
+  assert(implicit_base.iov_base == raw.iov_base);
+  assert(implicit_base.iov_len == raw.iov_len);
+
+  const iovec explicit_base = static_cast<iovec>(implicit);
+  assert(explicit_base.iov_base == raw.iov_base);
+  assert(explicit_base.iov_len == raw.iov_len);
+}
+
+void test_stream_sendmsg_and_recvmsg_with_multiple_iovs() {
+  auto [client, server] = make_connected_tcp_pair();
+  constexpr std::string_view payload = "scatter-gather";
+  constexpr std::size_t split = 8;
+
+  std::string first_storage(payload.substr(0, split));
+  std::string second_storage(payload.substr(split));
+  std::array<knet::message_iov, 2> send_iovs{
+      knet::message_iov(first_storage.data(), first_storage.size()),
+      knet::message_iov(second_storage.data(), second_storage.size()),
+  };
+  knet::message_header send_header(send_iovs);
+  assert(send_header.msghdr()->msg_iovlen == send_iovs.size());
+  assert(send_header.msghdr()->msg_iov ==
+         static_cast<::iovec*>(send_iovs.data()));
+
+  const auto sent = client.sendmsg(send_header);
+  assert(sent.has_value());
+  assert(*sent == static_cast<ssize_t>(payload.size()));
+
+  std::array<char, 32> recv_storage{};
+  constexpr std::size_t recv_split = 5;
+  std::array<knet::message_iov, 2> recv_iovs{
+      knet::message_iov(recv_storage.data(), recv_split),
+      knet::message_iov(recv_storage.data() + recv_split,
+                        recv_storage.size() - recv_split),
+  };
+  knet::message_header recv_header(recv_iovs);
+  assert(recv_header.msghdr()->msg_iovlen == recv_iovs.size());
+
+  const auto received = server.recvmsg(recv_header, MSG_DONTWAIT);
+  assert(received.has_value());
+  assert(*received == static_cast<ssize_t>(payload.size()));
+  assert(std::string_view(recv_storage.data(), payload.size()) == payload);
+
+  std::array<knet::message_iov, 0> empty_iovs{};
+  knet::message_header empty_header(empty_iovs);
+  assert(empty_header.msghdr()->msg_iov == nullptr);
+  assert(empty_header.msghdr()->msg_iovlen == 0);
 }
 
 void test_stream_shutdown_and_half_close() {
@@ -732,7 +801,7 @@ void test_sendmsg_suppresses_sigpipe() {
   assert(!sigismember(&pending, SIGPIPE));
 
   char payload = 'x';
-  knet::buffer send_buffer(&payload, sizeof(payload));
+  knet::message_iov send_buffer(&payload, sizeof(payload));
   knet::message_header send_header(send_buffer);
 
   const auto sent = sender.sendmsg(send_header);
@@ -755,7 +824,7 @@ void test_datagram_sendmsg_and_recvmsg() {
 
   constexpr std::string_view payload = "sendmsg-datagram";
   std::string send_storage(payload);
-  knet::buffer send_buffer(send_storage.data(), send_storage.size());
+  knet::message_iov send_buffer(send_storage.data(), send_storage.size());
   knet::endpoint destination = server_endpoint;
   knet::message_header send_header(destination, send_buffer);
 
@@ -764,7 +833,7 @@ void test_datagram_sendmsg_and_recvmsg() {
   assert(*sent == static_cast<ssize_t>(payload.size()));
 
   char peek_storage[32]{};
-  knet::buffer peek_buffer(peek_storage, sizeof(peek_storage));
+  knet::message_iov peek_buffer(peek_storage, sizeof(peek_storage));
   knet::endpoint peek_sender = make_ipv4_endpoint("192.0.2.1", 1);
   knet::message_header peek_header(peek_sender, peek_buffer);
 
@@ -778,7 +847,7 @@ void test_datagram_sendmsg_and_recvmsg() {
   assert(peek_header.msghdr()->msg_namelen == sizeof(sockaddr_in));
 
   char recv_storage[32]{};
-  knet::buffer recv_buffer(recv_storage, sizeof(recv_storage));
+  knet::message_iov recv_buffer(recv_storage, sizeof(recv_storage));
   knet::endpoint sender = make_ipv4_endpoint("192.0.2.1", 1);
   knet::message_header recv_header(sender, recv_buffer);
 
@@ -795,18 +864,63 @@ void test_datagram_sendmsg_and_recvmsg() {
   assert(drained.error() ==
          std::make_error_code(std::errc::resource_unavailable_try_again));
 
-  knet::buffer zero_send_buffer(nullptr, 0);
+  knet::message_iov zero_send_buffer(nullptr, 0);
   knet::message_header zero_send_header(destination, zero_send_buffer);
   const auto zero_sent = client.sendmsg(zero_send_header);
   assert(zero_sent.has_value());
   assert(*zero_sent == 0);
 
   char zero_recv_storage[1]{};
-  knet::buffer zero_recv_buffer(zero_recv_storage, sizeof(zero_recv_storage));
+  knet::message_iov zero_recv_buffer(zero_recv_storage,
+                                     sizeof(zero_recv_storage));
   knet::message_header zero_recv_header(sender, zero_recv_buffer);
   const auto zero_received = server.recvmsg(zero_recv_header);
   assert(zero_received.has_value());
   assert(*zero_received == 0);
+}
+
+void test_datagram_sendmsg_and_recvmsg_with_multiple_iovs() {
+  knet::socket server(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  assert_success(server.bind(make_ipv4_endpoint("127.0.0.1", 0)));
+  const auto server_endpoint = expect_value(server.local_endpoint());
+
+  knet::socket client(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  assert_success(client.bind(make_ipv4_endpoint("127.0.0.1", 0)));
+  const auto client_endpoint = expect_value(client.local_endpoint());
+
+  constexpr std::string_view payload = "datagram-multi-iov";
+  constexpr std::size_t split = 8;
+  std::string first_storage(payload.substr(0, split));
+  std::string second_storage(payload.substr(split));
+  std::array<knet::message_iov, 2> send_iovs{
+      knet::message_iov(first_storage.data(), first_storage.size()),
+      knet::message_iov(second_storage.data(), second_storage.size()),
+  };
+  knet::endpoint destination = server_endpoint;
+  knet::message_header send_header(destination, send_iovs);
+  assert(send_header.msghdr()->msg_iovlen == send_iovs.size());
+
+  const auto sent = client.sendmsg(send_header);
+  assert(sent.has_value());
+  assert(*sent == static_cast<ssize_t>(payload.size()));
+
+  std::array<char, 32> recv_storage{};
+  constexpr std::size_t recv_split = 5;
+  std::array<knet::message_iov, 2> recv_iovs{
+      knet::message_iov(recv_storage.data(), recv_split),
+      knet::message_iov(recv_storage.data() + recv_split,
+                        recv_storage.size() - recv_split),
+  };
+  knet::endpoint sender = make_ipv4_endpoint("192.0.2.1", 1);
+  knet::message_header recv_header(sender, recv_iovs);
+  assert(recv_header.msghdr()->msg_iovlen == recv_iovs.size());
+
+  const auto received = server.recvmsg(recv_header, MSG_DONTWAIT);
+  assert(received.has_value());
+  assert(*received == static_cast<ssize_t>(payload.size()));
+  assert(std::string_view(recv_storage.data(), payload.size()) == payload);
+  assert(sender.family() == AF_INET);
+  assert(sender.to_string() == client_endpoint.to_string());
 }
 
 void test_sendmsg_recvmsg_with_control_message() {
@@ -819,8 +933,8 @@ void test_sendmsg_recvmsg_with_control_message() {
   assert(::pipe(pipe_fds) == 0);
 
   std::string payload = "descriptor";
-  knet::buffer send_buffer(payload.data(), payload.size());
-  knet::control_message<int, SOL_SOCKET, SCM_RIGHTS> sent_control(pipe_fds[0]);
+  knet::message_iov send_buffer(payload.data(), payload.size());
+  knet::message_control<SOL_SOCKET, SCM_RIGHTS, int> sent_control(pipe_fds[0]);
   knet::message_header send_header(send_buffer, sent_control);
 
   const auto sent = sender.sendmsg(send_header);
@@ -829,8 +943,8 @@ void test_sendmsg_recvmsg_with_control_message() {
   assert(::close(pipe_fds[0]) == 0);
 
   char recv_storage[32]{};
-  knet::buffer recv_buffer(recv_storage, sizeof(recv_storage));
-  knet::control_message<int, SOL_SOCKET, SCM_RIGHTS> received_control(-1);
+  knet::message_iov recv_buffer(recv_storage, sizeof(recv_storage));
+  knet::message_control<SOL_SOCKET, SCM_RIGHTS, int> received_control(-1);
   knet::message_header recv_header(recv_buffer, received_control);
 
   const auto received =
@@ -1067,7 +1181,7 @@ void test_moved_from_socket_reports_errors() {
   assert(!sent_to.has_value());
   assert(sent_to.error() == expected);
 
-  knet::buffer message_buffer(&byte, sizeof(byte));
+  knet::message_iov message_buffer(&byte, sizeof(byte));
   knet::message_header message(message_buffer);
 
   const auto received_msg = source.recvmsg(message);
@@ -1115,10 +1229,13 @@ int main() {
   test_send_all_retries_transient_errors();
   test_datagram_sendto_peekfrom_and_recvfrom();
   test_stream_sendmsg_and_recvmsg();
+  test_message_iov_iovec_conversions();
+  test_stream_sendmsg_and_recvmsg_with_multiple_iovs();
   test_stream_shutdown_and_half_close();
   test_shutdown_error_paths();
   test_sendmsg_suppresses_sigpipe();
   test_datagram_sendmsg_and_recvmsg();
+  test_datagram_sendmsg_and_recvmsg_with_multiple_iovs();
   test_sendmsg_recvmsg_with_control_message();
   test_socket_options();
   test_ip_and_timestamp_options();

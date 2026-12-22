@@ -312,16 +312,17 @@ class socket {
   /**
    * @brief Receive a message with an optional peer address and control data.
    *
-   * Wraps `::recvmsg()`. Payload data is written into the `iovec` referenced
-   * by `header`, the sender address is written into the endpoint referenced by
-   * `header` when present, and received ancillary data is written into the
-   * header's owned control-message storage. The kernel updates the header's
-   * `msg_namelen`, `msg_controllen`, and `msg_flags` fields; inspect
-   * `header.msghdr()` after the call to retrieve the actual address length,
-   * control-data length, and received message flags.
+   * Wraps `::recvmsg()`. Payload data is written into the `knet::message_iov`
+   * referenced by `header`, the sender address is written into the endpoint
+   * referenced by `header` when present, and received ancillary data is
+   * written into the header's owned control-message storage. The kernel
+   * updates the header's `msg_namelen`, `msg_controllen`, and `msg_flags`
+   * fields; inspect `header.msghdr()` after the call to retrieve the actual
+   * address length, control-data length, and received message flags.
    *
-   * The `buffer` and `endpoint` objects referenced by `header`, along with
-   * their underlying storage, must remain alive and unmoved during the call.
+   * The `knet::message_iov` objects and `endpoint` object referenced by
+   * `header`, along with their underlying storage, must remain alive and
+   * unmoved during the call.
    *
    * @param header Message header describing the receive buffer and optional
    *        endpoint and control-message storage.
@@ -344,15 +345,16 @@ class socket {
    *        data.
    *
    * Wraps `::sendmsg()` with `MSG_NOSIGNAL` always set, so writing to a closed
-   * peer does not raise `SIGPIPE`. Payload data is sent from the `iovec`
-   * referenced by `header`; for unconnected sockets, the destination address
-   * is taken from the endpoint referenced by `header`. Any control messages
-   * are sent from the header's owned control-message storage.
+   * peer does not raise `SIGPIPE`. Payload data is sent from the
+   * `knet::message_iov` referenced by `header`; for unconnected sockets, the
+   * destination address is taken from the endpoint referenced by `header`. Any
+   * control messages are sent from the header's owned control-message storage.
    *
-   * The `buffer` and `endpoint` objects referenced by `header`, along with
-   * their underlying storage, must remain alive and unmoved during the call.
-   * For an unconnected datagram socket, `header` must contain a destination
-   * endpoint; otherwise the call fails with `EDESTADDRREQ`.
+   * The `knet::message_iov` objects and `endpoint` object referenced by
+   * `header`, along with their underlying storage, must remain alive and
+   * unmoved during the call. For an unconnected datagram socket, `header` must
+   * contain a destination endpoint; otherwise the call fails with
+   * `EDESTADDRREQ`.
    *
    * @param header Message header describing the payload, optional destination
    *        endpoint, and optional control messages.
