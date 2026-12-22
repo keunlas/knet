@@ -1,5 +1,5 @@
-#ifndef KNET_MESSAGE_H_
-#define KNET_MESSAGE_H_
+#ifndef KNET_SOCKET_MESSAGE_H_
+#define KNET_SOCKET_MESSAGE_H_
 
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -18,13 +18,13 @@ namespace knet {
 /**
  * @brief Non-owning, `iovec`-compatible view over a contiguous byte buffer.
  *
- * Publicly derives from POSIX `struct iovec`, so a `knet::message_iov` object
+ * Publicly derives from POSIX `struct iovec`, so a `knet::sockmsg_iobuf` object
  * (or a contiguous array of objects) can be referenced directly by
  * `msghdr::msg_iov`. `iov_base` points to the first unconsumed byte and
  * `iov_len` is the number of bytes remaining.
  *
  * The view does not own or free the underlying memory, so the caller must
- * keep the referenced storage alive and valid while the `knet::message_iov`,
+ * keep the referenced storage alive and valid while the `knet::sockmsg_iobuf`,
  * or any copy of it, is in use.
  *
  * Advancing the view with `operator+=` or `operator+` saturates at the end of
@@ -38,14 +38,14 @@ namespace knet {
  *     size_t iov_len; // Length of data.
  *   };
  */
-class message_iov : public iovec {
+class sockmsg_iobuf : public iovec {
  public:
   /**
    * @brief Construct an empty view.
    *
    * An empty view has `iov_base == nullptr` and `iov_len == 0`.
    */
-  message_iov() noexcept : iovec{nullptr, 0} {}
+  sockmsg_iobuf() noexcept : iovec{nullptr, 0} {}
 
   /**
    * @brief Construct a view over an existing memory range.
@@ -54,17 +54,17 @@ class message_iov : public iovec {
    *        `len` is non-zero and must remain valid while this view is used.
    * @param len Number of bytes in the range. Must be zero when `buf` is null.
    */
-  message_iov(void* buf, size_t len) noexcept : iovec{buf, len} {}
+  sockmsg_iobuf(void* buf, size_t len) noexcept : iovec{buf, len} {}
 
   /**
    * @brief Construct a view by copying a POSIX `iovec`.
    *
    * This non-explicit converting constructor enables both implicit and
-   * explicit conversions from `iovec` to `knet::message_iov`.
+   * explicit conversions from `iovec` to `knet::sockmsg_iobuf`.
    *
    * @param iov Scatter/gather entry whose base and length are copied.
    */
-  message_iov(const iovec& iov) noexcept : iovec{iov} {}
+  sockmsg_iobuf(const iovec& iov) noexcept : iovec{iov} {}
 
   /**
    * @brief Get a mutable pointer to the first unconsumed byte.
@@ -102,7 +102,7 @@ class message_iov : public iovec {
    * @param n Number of bytes to consume.
    * @return Reference to this view.
    */
-  message_iov& operator+=(size_t n) noexcept {
+  sockmsg_iobuf& operator+=(size_t n) noexcept {
     size_t consumed = n < iov_len ? n : iov_len;
     if (consumed != 0) {
       iov_base = static_cast<char*>(iov_base) + consumed;
@@ -120,25 +120,25 @@ class message_iov : public iovec {
    * @return A new view representing the remaining range. If `n` is at least
    *         `size()`, the returned view is empty.
    */
-  message_iov operator+(std::size_t n) const noexcept {
-    message_iov view(*this);
+  sockmsg_iobuf operator+(std::size_t n) const noexcept {
+    sockmsg_iobuf view(*this);
     view += n;
     return view;
   }
 };
 
-static_assert(std::is_standard_layout_v<message_iov>,
-              "message_iov must remain standard-layout for iovec arrays");
-static_assert(sizeof(message_iov) == sizeof(iovec),
-              "message_iov must match iovec size for scatter/gather arrays");
-static_assert(alignof(message_iov) == alignof(iovec),
-              "message_iov must match iovec alignment");
+static_assert(std::is_standard_layout_v<sockmsg_iobuf>,
+              "sockmsg_iobuf must remain standard-layout for iovec arrays");
+static_assert(sizeof(sockmsg_iobuf) == sizeof(iovec),
+              "sockmsg_iobuf must match iovec size for scatter/gather arrays");
+static_assert(alignof(sockmsg_iobuf) == alignof(iovec),
+              "sockmsg_iobuf must match iovec alignment");
 
 /**
  * @brief Describes a single POSIX ancillary control message.
  *
  * Combines a compile-time protocol level and control message type with a
- * payload value. `message_header` serializes a `message_control` into the
+ * payload value. `sockmsg_header` serializes a `sockmsg_control` into the
  * control-data area of a `struct msghdr` using `CMSG_LEN()` and `CMSG_SPACE()`.
  *
  * @tparam LEVEL Protocol level (e.g., `SOL_SOCKET`).
@@ -147,14 +147,14 @@ static_assert(alignof(message_iov) == alignof(iovec),
  *         payload is copied into the control buffer as raw bytes.
  */
 template <int LEVEL, int TYPE, typename T>
-class message_control {
+class sockmsg_control {
  public:
   /**
    * @brief Construct a control message holding `value`.
    *
    * @param value Payload to store in the control message.
    */
-  message_control(T value) : payload_(value) {}
+  sockmsg_control(T value) : payload_(value) {}
 
   /**
    * @brief Get the protocol level for the control message.
@@ -210,10 +210,10 @@ class message_control {
 };
 
 /**
- * @brief Type trait identifying `knet::message_control` specializations.
+ * @brief Type trait identifying `knet::sockmsg_control` specializations.
  *
  * The primary template derives from `std::false_type`; a partial
- * specialization for `message_control<L, Ty, T>` derives from
+ * specialization for `sockmsg_control<L, Ty, T>` derives from
  * `std::true_type`.
  *
  * @note This trait does not remove cv-qualifiers or references. Use
@@ -224,32 +224,32 @@ class message_control {
 template <typename X>
 struct is_control_message : std::false_type {};
 
-/// Specialization for `message_control`; inherits from `std::true_type`.
+/// Specialization for `sockmsg_control`; inherits from `std::true_type`.
 template <int L, int Ty, typename T>
-struct is_control_message<message_control<L, Ty, T>> : std::true_type {};
+struct is_control_message<sockmsg_control<L, Ty, T>> : std::true_type {};
 
 /**
  * @brief Owns control-message storage and a POSIX `struct msghdr`.
  *
- * Serializes the supplied `message_control` objects into an internal,
+ * Serializes the supplied `sockmsg_control` objects into an internal,
  * contiguous control buffer and points the embedded `struct msghdr` at that
  * storage. The resulting header can be retrieved with `msghdr()` and passed
  * to socket operations such as `sendmsg()` and `recvmsg()`.
  *
  * The control-message buffer is owned by this object. The payload views and
  * endpoint objects referenced by the header are non-owning: the
- * `knet::message_iov` objects, their underlying storage, and the `endpoint`
+ * `knet::sockmsg_iobuf` objects, their underlying storage, and the `endpoint`
  * object must remain alive and must not be moved while the header is used.
  *
- * `message_header` is move-only. Moving transfers ownership of the internal
+ * `sockmsg_header` is move-only. Moving transfers ownership of the internal
  * control-message buffer and rebinds `msg_control` to the destination. The
  * moved-from object is left as an empty header.
  *
  * The pointer returned by `msghdr()` points to member storage owned by this
- * object and remains valid only while the `message_header` remains alive at
+ * object and remains valid only while the `sockmsg_header` remains alive at
  * the same address.
  */
-class message_header {
+class sockmsg_header {
  public:
   /**
    * @brief Construct a message header containing only control messages.
@@ -264,7 +264,7 @@ class message_header {
    */
   template <typename... Args>
     requires(knet::is_control_message<std::remove_cvref_t<Args>>::value && ...)
-  message_header(Args&&... args) : cmsgs_((args.cmsg_space() + ... + 0), 0) {
+  sockmsg_header(Args&&... args) : cmsgs_((args.cmsg_space() + ... + 0), 0) {
     (cmsg_add(args), ...);
     hdr_.msg_control = cmsgs_.data();
   }
@@ -287,7 +287,7 @@ class message_header {
    */
   template <typename... Args>
     requires(knet::is_control_message<std::remove_cvref_t<Args>>::value && ...)
-  message_header(std::span<knet::message_iov> iovs, Args&&... args)
+  sockmsg_header(std::span<knet::sockmsg_iobuf> iovs, Args&&... args)
       : cmsgs_((args.cmsg_space() + ... + 0), 0) {
     (cmsg_add(args), ...);
     hdr_.msg_control = cmsgs_.data();
@@ -299,21 +299,21 @@ class message_header {
    * @brief Construct a message header with one payload view and control
    *        messages.
    *
-   * Exposes `buf` as a single payload `knet::message_iov` (`msg_iov` points to
-   * `buf` and `msg_iovlen` is `1`), serializes `args` in order into the
+   * Exposes `buf` as a single payload `knet::sockmsg_iobuf` (`msg_iov` points
+   * to `buf` and `msg_iovlen` is `1`), serializes `args` in order into the
    * internal control buffer, and leaves `msg_name` cleared.
    *
    * @tparam Args Control message argument types. Each type, after removing
    *         cv-qualifiers and references, must satisfy `is_control_message`.
-   * @param buf View used as the single payload `iovec`. The `knet::message_iov`
-   *        object and its underlying storage must remain alive and unmoved
-   *        while the header is used.
+   * @param buf View used as the single payload `iovec`. The
+   *        `knet::sockmsg_iobuf` object and its underlying storage must remain
+   *        alive and unmoved while the header is used.
    * @param args Control messages to serialize in order.
    */
   template <typename... Args>
     requires(knet::is_control_message<std::remove_cvref_t<Args>>::value && ...)
-  message_header(knet::message_iov& buf, Args&&... args)
-      : message_header(std::span<knet::message_iov>(&buf, 1),
+  sockmsg_header(knet::sockmsg_iobuf& buf, Args&&... args)
+      : sockmsg_header(std::span<knet::sockmsg_iobuf>(&buf, 1),
                        std::forward<Args>(args)...) {}
 
   /**
@@ -335,9 +335,9 @@ class message_header {
    */
   template <typename... Args>
     requires(knet::is_control_message<std::remove_cvref_t<Args>>::value && ...)
-  message_header(knet::endpoint& target, std::span<knet::message_iov> iovs,
+  sockmsg_header(knet::endpoint& target, std::span<knet::sockmsg_iobuf> iovs,
                  Args&&... args)
-      : message_header(iovs, std::forward<Args>(args)...) {
+      : sockmsg_header(iovs, std::forward<Args>(args)...) {
     hdr_.msg_name = target.addr();
     hdr_.msg_namelen = target.socklen();
   }
@@ -347,23 +347,24 @@ class message_header {
    *        control messages.
    *
    * Sets `msg_name` and `msg_namelen` from `target`, exposes `buf` as a single
-   * payload `knet::message_iov` (`msg_iov` points to `buf` and `msg_iovlen` is
-   * `1`), and serializes `args` in order into the internal control buffer.
+   * payload `knet::sockmsg_iobuf` (`msg_iov` points to `buf` and `msg_iovlen`
+   * is `1`), and serializes `args` in order into the internal control buffer.
    *
    * @tparam Args Control message argument types. Each type, after removing
    *         cv-qualifiers and references, must satisfy `is_control_message`.
    * @param target Endpoint providing the address for an outgoing message or
    *        receiving the peer address for an incoming message. It must remain
    *        alive and unmoved while the header is used.
-   * @param buf View used as the single payload `iovec`. The `knet::message_iov`
-   *        object and its underlying storage must remain alive and unmoved
-   *        while the header is used.
+   * @param buf View used as the single payload `iovec`. The
+   *        `knet::sockmsg_iobuf` object and its underlying storage must remain
+   *        alive and unmoved while the header is used.
    * @param args Control messages to serialize in order.
    */
   template <typename... Args>
     requires(knet::is_control_message<std::remove_cvref_t<Args>>::value && ...)
-  message_header(knet::endpoint& target, knet::message_iov& buf, Args&&... args)
-      : message_header(target, std::span<knet::message_iov>(&buf, 1),
+  sockmsg_header(knet::endpoint& target, knet::sockmsg_iobuf& buf,
+                 Args&&... args)
+      : sockmsg_header(target, std::span<knet::sockmsg_iobuf>(&buf, 1),
                        std::forward<Args>(args)...) {}
 
   /**
@@ -371,13 +372,13 @@ class message_header {
    *
    * Transfers ownership of the serialized control-message buffer and rebinds
    * `msg_control` to the destination. References to the external
-   * `knet::message_iov` array and `endpoint` object are transferred with the
+   * `knet::sockmsg_iobuf` array and `endpoint` object are transferred with the
    * header. `other` is left as an empty header with a zero-initialized
    * `struct msghdr`.
    *
    * @param other Message header to move from.
    */
-  message_header(message_header&& other) noexcept
+  sockmsg_header(sockmsg_header&& other) noexcept
       : hdr_(other.hdr_), cmsgs_(std::move(other.cmsgs_)) {
     hdr_.msg_control = cmsgs_.data();
 
@@ -396,7 +397,7 @@ class message_header {
    * @param other Message header to move from.
    * @return Reference to this message header.
    */
-  message_header& operator=(message_header&& other) noexcept {
+  sockmsg_header& operator=(sockmsg_header&& other) noexcept {
     if (this != &other) {
       cmsgs_ = std::move(other.cmsgs_);
       hdr_ = other.hdr_;
@@ -412,12 +413,12 @@ class message_header {
   /**
    * @brief Copy construction is disabled; message headers are move-only.
    */
-  message_header(const message_header&) = delete;
+  sockmsg_header(const sockmsg_header&) = delete;
 
   /**
    * @brief Copy assignment is disabled; message headers are move-only.
    */
-  message_header& operator=(const message_header&) = delete;
+  sockmsg_header& operator=(const sockmsg_header&) = delete;
 
   /**
    * @brief Get the underlying POSIX message header.
@@ -450,7 +451,7 @@ class message_header {
    * @param cmsg Control message to append.
    */
   template <int LEVEL, int TYPE, typename T>
-  void cmsg_add(const knet::message_control<LEVEL, TYPE, T>& cmsg) noexcept {
+  void cmsg_add(const knet::sockmsg_control<LEVEL, TYPE, T>& cmsg) noexcept {
     auto c =
         reinterpret_cast<struct cmsghdr*>(cmsgs_.data() + hdr_.msg_controllen);
     std::memset(c, 0, cmsg.cmsg_space());
@@ -471,4 +472,4 @@ class message_header {
 
 }  // namespace knet
 
-#endif  // !KNET_MESSAGE_H_
+#endif  // !KNET_SOCKET_MESSAGE_H_

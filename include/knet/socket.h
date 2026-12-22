@@ -10,7 +10,7 @@
 #include <system_error>
 
 #include "knet/endpoint.h"
-#include "knet/message.h"
+#include "knet/socket_message.h"
 
 namespace knet {
 
@@ -312,15 +312,16 @@ class socket {
   /**
    * @brief Receive a message with an optional peer address and control data.
    *
-   * Wraps `::recvmsg()`. Payload data is written into the `knet::message_iov`
-   * referenced by `header`, the sender address is written into the endpoint
-   * referenced by `header` when present, and received ancillary data is
-   * written into the header's owned control-message storage. The kernel
-   * updates the header's `msg_namelen`, `msg_controllen`, and `msg_flags`
-   * fields; inspect `header.msghdr()` after the call to retrieve the actual
-   * address length, control-data length, and received message flags.
+   * Wraps `::recvmsg()`. Payload data is written into the
+   * `knet::sockmsg_iobuf` referenced by `header`, the sender address is written
+   * into the endpoint referenced by `header` when present, and received
+   * ancillary data is written into the header's owned control-message storage.
+   * The kernel updates the header's `msg_namelen`, `msg_controllen`, and
+   * `msg_flags` fields; inspect `header.msghdr()` after the call to retrieve
+   * the actual address length, control-data length, and received message
+   * flags.
    *
-   * The `knet::message_iov` objects and `endpoint` object referenced by
+   * The `knet::sockmsg_iobuf` objects and `endpoint` object referenced by
    * `header`, along with their underlying storage, must remain alive and
    * unmoved during the call.
    *
@@ -337,7 +338,7 @@ class socket {
    *         truncated, the call succeeds and sets `MSG_CTRUNC` in the header's
    *         `msg_flags`.
    */
-  std::expected<ssize_t, std::error_code> recvmsg(knet::message_header& header,
+  std::expected<ssize_t, std::error_code> recvmsg(knet::sockmsg_header& header,
                                                   int msg_flags = 0);
 
   /**
@@ -346,11 +347,11 @@ class socket {
    *
    * Wraps `::sendmsg()` with `MSG_NOSIGNAL` always set, so writing to a closed
    * peer does not raise `SIGPIPE`. Payload data is sent from the
-   * `knet::message_iov` referenced by `header`; for unconnected sockets, the
+   * `knet::sockmsg_iobuf` referenced by `header`; for unconnected sockets, the
    * destination address is taken from the endpoint referenced by `header`. Any
    * control messages are sent from the header's owned control-message storage.
    *
-   * The `knet::message_iov` objects and `endpoint` object referenced by
+   * The `knet::sockmsg_iobuf` objects and `endpoint` object referenced by
    * `header`, along with their underlying storage, must remain alive and
    * unmoved during the call. For an unconnected datagram socket, `header` must
    * contain a destination endpoint; otherwise the call fails with
@@ -368,7 +369,7 @@ class socket {
    *         raising `SIGPIPE`.
    */
   std::expected<ssize_t, std::error_code> sendmsg(
-      const knet::message_header& header, int msg_flags = 0);
+      const knet::sockmsg_header& header, int msg_flags = 0);
 
   /**
    * @brief Shut down part or all of a full-duplex connection.

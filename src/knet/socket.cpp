@@ -168,7 +168,7 @@ std::expected<ssize_t, std::error_code> socket::sendto(
 }
 
 std::expected<ssize_t, std::error_code> socket::recvmsg(
-    knet::message_header& header, int msg_flags) {
+    knet::sockmsg_header& header, int msg_flags) {
   ssize_t ret = ::recvmsg(sock_fd_, header.msghdr(), msg_flags);
   if (ret < 0) {
     return std::unexpected(std::make_error_code(static_cast<std::errc>(errno)));
@@ -177,7 +177,7 @@ std::expected<ssize_t, std::error_code> socket::recvmsg(
 }
 
 std::expected<ssize_t, std::error_code> socket::sendmsg(
-    const knet::message_header& header, int msg_flags) {
+    const knet::sockmsg_header& header, int msg_flags) {
   ssize_t ret = ::sendmsg(sock_fd_, header.msghdr(), MSG_NOSIGNAL | msg_flags);
   if (ret < 0) {
     return std::unexpected(std::make_error_code(static_cast<std::errc>(errno)));
