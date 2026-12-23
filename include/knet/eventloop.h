@@ -5,13 +5,10 @@
 #include <sys/eventfd.h>
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <exception>
-#include <expected>
 #include <functional>
 #include <mutex>
-#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -45,16 +42,16 @@ struct operate_context {
  * eventfd used to wake the owner thread. The loop is bound to the thread that
  * constructs it, and only one `eventloop` may be active on a thread at a time.
  *
- * Owner-thread operations (`run()`, `run_after()`, `run_at()`, `run_every()`,
- * `get_sqe()`, and `attach()`) must be called from the constructing thread.
- * Cross-thread operations (`run_in_loop()`, `queue_in_loop()`, `stop()`, and
- * `cancel_operation()`) may be called from any thread.
+ * Owner-thread operations (`run()`, `get_sqe()`, and `attach()`) must be
+ * called from the constructing thread. Cross-thread operations
+ * (`run_in_loop()`, `queue_in_loop()`, `stop()`, and `cancel_operation()`)
+ * may be called from any thread.
  *
- * All callbacks execute on the owner thread. Pending, timer, and attached
- * completion callbacks are dispatched from `run()`. If such a callback throws,
- * the loop stops accepting new work, cancels and drains in-flight requests,
- * and rethrows the first captured exception from `run()`. A loop may be run
- * again after `run()` returns.
+ * All callbacks execute on the owner thread. Pending and attached completion
+ * callbacks are dispatched from `run()`. If such a callback throws, the loop
+ * stops accepting new work, cancels and drains in-flight requests, and
+ * rethrows the first captured exception from `run()`. A loop may be run again
+ * after `run()` returns.
  */
 class eventloop {
  public:
@@ -110,8 +107,7 @@ class eventloop {
    *
    * Submits queued SQEs, waits for completions, dispatches completion
    * callbacks, and executes callbacks queued through `queue_in_loop()` or
-   * `run_in_loop()`. Waiting uses an internal 8-second timeout as a liveness
-   * bound; it does not delay shorter operations or timers.
+   * `run_in_loop()`.
    *
    * `run()` returns after `stop()` is requested. If `stop()` was called before
    * entering `run()`, that pending stop request is consumed and this call
@@ -121,9 +117,9 @@ class eventloop {
    * @throws std::system_error if called from a non-owner thread
    *         (`operation_not_permitted`), if the loop is already running
    *         (`EALREADY`), or if an internal io_uring operation fails.
-   * @note Any exception thrown by a pending, attached-completion, or timer
-   *       callback is rethrown from `run()` after cleanup. Reentrant calls to
-   *       `run()` from a callback are rejected with `EALREADY`.
+   * @note Any exception thrown by a pending or attached-completion callback is
+   *       rethrown from `run()` after cleanup. Reentrant calls to `run()` from
+   *       a callback are rejected with `EALREADY`.
    */
   void run();
 
@@ -174,129 +170,14 @@ class eventloop {
   void queue_in_loop(std::function<void()> cb);
 
   /**
-   * @brief Schedule a one-shot callback after a relative delay.
-   *
-   * Must be called from the owner thread while `run()` is active. The timeout
-   * request is prepared immediately and submitted to the kernel at the next
-   * submission point of the loop. The relative countdown starts when the
-   * request is submitted, not when `run_after()` returns; a blocking callback
-   * delays the next submission and therefore the countdown.
-   *
-   * @param delay_sec Delay in seconds. Must be finite and non-negative; zero
-   *        is valid. Values whose nanosecond representation exceeds
-   *        `int64_t` range are rejected.
-   * @param cb Callback invoked once on the owner thread after expiry. An empty
-   *        callback is allowed.
-   * @return Timer context ID on success, or `std::errc::invalid_argument` for
-   *         an invalid delay or `std::errc::operation_not_permitted` if called
-   *         from a non-owner thread or while the loop is not running.
-   * @throws std::system_error if preparing or submitting an io_uring request
-   *         fails.
-   * @throws std::runtime_error if the SQE ring or context ID space is
-   *         exhausted.
-   * @note If cancellation succeeds before the timer completion is posted,
-   *       `cb` is not invoked. If the loop stops before the timer fires,
-   *       cleanup cancels the pending request. Exceptions thrown by `cb` are
-   *       rethrown by `run()` after cleanup.
-   */
-  std::expected<uint64_t, std::error_code> run_after(double delay_sec,
-                                                     std::function<void()> cb);
-
-  /**
-   * @brief Schedule a one-shot callback at an absolute monotonic time point.
-   *
-   * Must be called from the owner thread while `run()` is active. The deadline
-   * is submitted with `IORING_TIMEOUT_ABS` on `CLOCK_MONOTONIC`, the monotonic
-   * uptime clock backing `std::chrono::steady_clock` on Linux. It is not based
-   * on process runtime and is unaffected by wall-clock adjustments. Unlike
-   * `run_after()`, the target time is not shifted if submission happens later:
-   * the timeout is still tied to `deadline`, and a deadline already in the past
-   * fires as soon as the request is submitted on the next loop turn.
-   *
-   * @param deadline Absolute monotonic time point at which to invoke `cb`.
-   * @param cb Callback invoked once on the owner thread at or after `deadline`.
-   *        An empty callback is allowed.
-   * @return Timer context ID on success, `std::errc::invalid_argument` if
-   *         `deadline` cannot be represented as a non-negative 64-bit
-   *         nanosecond timestamp, or `std::errc::operation_not_permitted` if
-   *         called from a non-owner thread or while the loop is not running.
-   * @throws std::system_error if preparing or submitting an io_uring request
-   *         fails.
-   * @throws std::runtime_error if the SQE ring or context ID space is
-   *         exhausted.
-   * @note If cancellation succeeds before the timer completion is posted, `cb`
-   *       is not invoked. If the loop stops before the timer fires, cleanup
-   *       cancels the pending request. Exceptions thrown by `cb` are rethrown
-   *       by `run()` after cleanup.
-   */
-  std::expected<uint64_t, std::error_code> run_at(
-      std::chrono::steady_clock::time_point deadline, std::function<void()> cb);
-
-  /**
-   * @brief Schedule a one-shot callback at an absolute wall-clock time point.
-   *
-   * Must be called from the owner thread while `run()` is active. The deadline
-   * is submitted with `IORING_TIMEOUT_ABS | IORING_TIMEOUT_REALTIME` on
-   * `CLOCK_REALTIME`, the wall-clock source backing
-   * `std::chrono::system_clock` on Linux. A deadline already in the past fires
-   * as soon as the request is submitted on the next loop turn.
-   *
-   * @param deadline Absolute wall-clock time point at which to invoke `cb`.
-   * @param cb Callback invoked once on the owner thread at or after `deadline`.
-   *        An empty callback is allowed.
-   * @return Timer context ID on success, `std::errc::invalid_argument` if
-   *         `deadline` cannot be represented as a non-negative 64-bit
-   *         nanosecond Unix timestamp, or `std::errc::operation_not_permitted`
-   *         if called from a non-owner thread or while the loop is not running.
-   * @throws std::system_error if preparing or submitting an io_uring request
-   *         fails.
-   * @throws std::runtime_error if the SQE ring or context ID space is
-   *         exhausted.
-   * @note The wall clock may be adjusted by NTP or system configuration, so
-   *       expiration follows `CLOCK_REALTIME` changes. Use the `steady_clock`
-   *       overload for timeouts that must be immune to clock adjustments.
-   */
-  std::expected<uint64_t, std::error_code> run_at(
-      std::chrono::system_clock::time_point deadline, std::function<void()> cb);
-
-  /**
-   * @brief Schedule a recurring callback at a fixed relative interval.
-   *
-   * Must be called from the owner thread while `run()` is active. The timer
-   * repeats until canceled with `cancel_operation()` or until the loop stops.
-   * As with `run_after()`, the relative interval starts when the request is
-   * first submitted to the kernel at the next submission point of the loop.
-   *
-   * @param intvl_sec Interval in seconds. Must be finite, positive, and at
-   *        least one nanosecond after conversion to nanoseconds.
-   * @param cb Callback invoked on the owner thread at each interval. An empty
-   *        callback is allowed.
-   * @return Timer context ID on success, or `std::errc::invalid_argument` for
-   *         an invalid interval or `std::errc::operation_not_permitted` if
-   *         called from a non-owner thread or while the loop is not running.
-   * @throws std::system_error if preparing or submitting an io_uring request
-   *         fails.
-   * @throws std::runtime_error if the SQE ring or context ID space is
-   *         exhausted.
-   * @note Canceling the timer stops future expirations, although CQEs already
-   *       posted before cancellation takes effect may still invoke `cb`.
-   *       Exceptions thrown by `cb` are rethrown by `run()` after cleanup.
-   */
-  std::expected<uint64_t, std::error_code> run_every(double intvl_sec,
-                                                     std::function<void()> cb);
-
-  /**
    * @brief Asynchronously request cancellation of an in-flight operation.
    *
    * Queues an `IORING_OP_ASYNC_CANCEL` request matched by the context ID
-   * returned from `run_after()`, `run_at()`, `run_every()`, or `attach()`.
-   * This method is thread-safe and wakes the loop when necessary, but it does
-   * not wait for the cancellation to complete.
+   * returned from `attach()`. This method is thread-safe and wakes the loop
+   * when necessary, but it does not wait for the cancellation to complete.
    *
    * @param ctx_idx Context ID of the operation to cancel.
-   * @note Canceling an unknown or already completed context ID is ignored. A
-   *       timer whose cancellation succeeds before completion is posted does
-   *       not invoke its callback.
+   * @note Canceling an unknown or already completed context ID is ignored.
    * @throws std::system_error if waking the internal eventfd fails with an
    *         error other than `EINTR` or `EAGAIN`.
    */
@@ -395,20 +276,6 @@ class eventloop {
   std::exception_ptr dispatch_cqes(std::exception_ptr error);
 
   std::exception_ptr dispatch(struct io_uring_cqe* cqe);
-
-  // With IORING_TIMEOUT_MULTISHOT:
-  //   repeats == 0 -> repeat indefinitely until canceled
-  //   repeats > 0  -> finish after exactly `repeats` completions
-  uint64_t attach_timeout(struct io_uring_sqe* sqe, std::function<void()> cb);
-
-  std::expected<uint64_t, std::error_code> schedule_timeout(
-      double seconds, unsigned int repeats, std::function<void()> cb);
-
-  std::expected<uint64_t, std::error_code> schedule_timeout_at(
-      std::chrono::steady_clock::time_point deadline, std::function<void()> cb);
-
-  std::expected<uint64_t, std::error_code> schedule_timeout_at(
-      std::chrono::system_clock::time_point deadline, std::function<void()> cb);
 
   void wakeup();
   void init_wakeup();

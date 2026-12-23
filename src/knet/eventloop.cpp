@@ -7,13 +7,9 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
-#include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <exception>
-#include <expected>
 #include <functional>
-#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -22,25 +18,6 @@
 #include <vector>
 
 namespace knet {
-
-namespace {
-
-template <typename Clock>
-std::expected<uint64_t, std::error_code> deadline_in_nanoseconds(
-    typename Clock::time_point deadline) {
-  const long double deadline_ns =
-      std::chrono::duration_cast<std::chrono::duration<long double, std::nano>>(
-          deadline.time_since_epoch())
-          .count();
-  if (!std::isfinite(deadline_ns) || deadline_ns < 0.0L ||
-      deadline_ns >
-          static_cast<long double>(std::numeric_limits<int64_t>::max())) {
-    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-  }
-  return static_cast<uint64_t>(deadline_ns);
-}
-
-}  // namespace
 
 operate_context::operate_context(
     std::function<void(int res, unsigned flags)> cb)
@@ -107,14 +84,11 @@ void eventloop::run() {
     init_wakeup();
 
     const unsigned int wait_nr{1};
-    struct io_uring_cqe* dummy_cqe{nullptr};
-    struct __kernel_timespec timeout{.tv_sec = 8, .tv_nsec = 0};
     while (!stop_requested_.load(std::memory_order_acquire)) {
       // to submit and wait
-      int ret = io_uring_submit_and_wait_timeout(&ring_, &dummy_cqe, wait_nr,
-                                                 &timeout, nullptr);
+      int ret = io_uring_submit_and_wait(&ring_, wait_nr);
       if (ret < 0) {
-        if (ret != -ETIME && ret != -EINTR && ret != -EAGAIN) {
+        if (ret != -EINTR && ret != -EAGAIN) {
           throw std::system_error(-ret, std::generic_category());
         }
       } else {
@@ -183,26 +157,6 @@ void eventloop::queue_in_loop(std::function<void()> cb) {
       !running_.load(std::memory_order_acquire)) {
     wakeup();
   }
-}
-
-std::expected<uint64_t, std::error_code> eventloop::run_after(
-    double delay_sec, std::function<void()> cb) {
-  return schedule_timeout(delay_sec, 1, std::move(cb));
-}
-
-std::expected<uint64_t, std::error_code> eventloop::run_at(
-    std::chrono::steady_clock::time_point deadline, std::function<void()> cb) {
-  return schedule_timeout_at(deadline, std::move(cb));
-}
-
-std::expected<uint64_t, std::error_code> eventloop::run_at(
-    std::chrono::system_clock::time_point deadline, std::function<void()> cb) {
-  return schedule_timeout_at(deadline, std::move(cb));
-}
-
-std::expected<uint64_t, std::error_code> eventloop::run_every(
-    double intvl_sec, std::function<void()> cb) {
-  return schedule_timeout(intvl_sec, 0, std::move(cb));
 }
 
 void eventloop::cancel_operation(uint64_t ctx_idx) {
@@ -300,105 +254,6 @@ std::exception_ptr eventloop::dispatch(struct io_uring_cqe* cqe) {
     }
   }
   return error;
-}
-
-uint64_t eventloop::attach_timeout(struct io_uring_sqe* sqe,
-                                   std::function<void()> cb) {
-  return attach(sqe, [cb = std::move(cb)](int res, unsigned /* flags */) {
-    if (res >= 0 || res == -ETIME) {
-      if (cb) cb();
-      return;
-    }
-    if (res == -ECANCELED) return;
-    throw std::system_error(-res, std::generic_category(), "io_uring timeout");
-  });
-}
-
-std::expected<uint64_t, std::error_code> eventloop::schedule_timeout(
-    double seconds, unsigned int repeats, std::function<void()> cb) {
-  const bool periodic = repeats == 0;
-  const auto not_permitted =
-      std::make_error_code(std::errc::operation_not_permitted);
-  if (!thread_check()) return std::unexpected(not_permitted);
-
-  if (!std::isfinite(seconds) || seconds < 0.0 ||
-      (periodic && seconds == 0.0)) {
-    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-  }
-
-  const long double timeout_ns_fp =
-      static_cast<long double>(seconds) * 1'000'000'000.0L;
-  if (timeout_ns_fp >
-      static_cast<long double>(std::numeric_limits<int64_t>::max())) {
-    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-  }
-
-  const uint64_t timeout_ns = static_cast<uint64_t>(timeout_ns_fp);
-  if (periodic && timeout_ns == 0) {
-    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-  }
-
-  struct io_uring_sqe* sqe = get_sqe();
-  if (!sqe) return std::unexpected(not_permitted);
-
-  io_uring_prep_timeout(
-      sqe, nullptr, repeats,
-      IORING_TIMEOUT_MULTISHOT | IORING_TIMEOUT_IMMEDIATE_ARG);
-  // IORING_TIMEOUT_IMMEDIATE_ARG interprets sqe->addr as nanoseconds.
-  sqe->addr = timeout_ns;
-
-  return attach_timeout(sqe, std::move(cb));
-}
-
-std::expected<uint64_t, std::error_code> eventloop::schedule_timeout_at(
-    std::chrono::steady_clock::time_point deadline, std::function<void()> cb) {
-  const auto not_permitted =
-      std::make_error_code(std::errc::operation_not_permitted);
-  if (!thread_check()) return std::unexpected(not_permitted);
-
-  const auto deadline_ns =
-      deadline_in_nanoseconds<std::chrono::steady_clock>(deadline);
-  if (!deadline_ns) return std::unexpected(deadline_ns.error());
-
-  struct io_uring_sqe* sqe = get_sqe();
-  if (!sqe) return std::unexpected(not_permitted);
-
-  // A zero count makes the timeout complete on expiry only. MULTISHOT is
-  // intentionally not set because the kernel rejects it with TIMEOUT_ABS.
-  io_uring_prep_timeout(sqe, nullptr, 0,
-                        IORING_TIMEOUT_ABS | IORING_TIMEOUT_IMMEDIATE_ARG);
-  // On Linux, steady_clock is backed by CLOCK_MONOTONIC.
-  // IORING_TIMEOUT_ABS + IMMEDIATE_ARG interprets sqe->addr as absolute
-  // nanoseconds in the selected clock's epoch.
-  sqe->addr = *deadline_ns;
-
-  return attach_timeout(sqe, std::move(cb));
-}
-
-std::expected<uint64_t, std::error_code> eventloop::schedule_timeout_at(
-    std::chrono::system_clock::time_point deadline, std::function<void()> cb) {
-  const auto not_permitted =
-      std::make_error_code(std::errc::operation_not_permitted);
-  if (!thread_check()) return std::unexpected(not_permitted);
-
-  const auto deadline_ns =
-      deadline_in_nanoseconds<std::chrono::system_clock>(deadline);
-  if (!deadline_ns) return std::unexpected(deadline_ns.error());
-
-  struct io_uring_sqe* sqe = get_sqe();
-  if (!sqe) return std::unexpected(not_permitted);
-
-  // A zero count makes the timeout complete on expiry only. MULTISHOT is
-  // intentionally not set because the kernel rejects it with TIMEOUT_ABS.
-  io_uring_prep_timeout(sqe, nullptr, 0,
-                        IORING_TIMEOUT_ABS | IORING_TIMEOUT_IMMEDIATE_ARG |
-                            IORING_TIMEOUT_REALTIME);
-  // On Linux, system_clock is backed by CLOCK_REALTIME.
-  // IORING_TIMEOUT_ABS + IMMEDIATE_ARG interprets sqe->addr as absolute
-  // nanoseconds in the selected clock's epoch.
-  sqe->addr = *deadline_ns;
-
-  return attach_timeout(sqe, std::move(cb));
 }
 
 void eventloop::wakeup() {
