@@ -261,7 +261,17 @@ class eventloop {
    * @return `true` if the caller is the thread that constructed the loop,
    *         `false` otherwise.
    */
-  bool thread_check();
+  bool owner_thread_check();
+
+  /**
+   * @brief Require the caller to be the event loop's owner thread.
+   *
+   * @param operation Optional operation name included in the exception
+   *        message. May be `nullptr` or empty.
+   * @throws std::system_error with `std::errc::operation_not_permitted` if
+   *         called from a thread other than the loop's owner thread.
+   */
+  void owner_thread_require(const char* operation = nullptr);
 
   /**
    * @brief Assert that the current thread owns this event loop.
@@ -270,7 +280,7 @@ class eventloop {
    *          called from a non-owner thread. The check is compiled out when
    *          `NDEBUG` is defined.
    */
-  void thread_assert();
+  void owner_thread_assert();
 
  private:
   std::exception_ptr dispatch_cqes(std::exception_ptr error);
@@ -286,26 +296,25 @@ class eventloop {
 
   static eventloop*& this_thread_loop();
   bool check_this_thread_loop();
-  void require_owner_thread(const char* operation);
 
  private:
   unsigned int qd_;
   unsigned int flags_;
   struct io_uring ring_{};
+
   std::atomic_bool running_{false};
   std::atomic_bool stop_requested_{false};
-
-  // Contexts are created and consumed only on the owner thread.
-  uint64_t next_ctx_idx_{0};
-  std::unordered_map<uint64_t, knet::operate_context> ctxs_{};
 
   int wakefd_{-1};
   eventfd_t wakebuf_{};
 
+  bool calling_pendings_{false};  // Accessed only on the owner thread.
   std::mutex pendings_mutex_{};
-  // Accessed only on the owner thread.
-  bool calling_pendings_{false};
   std::vector<std::function<void()>> pendings_{};
+
+  // Reserved idx range [0, 999]
+  uint64_t next_ctx_idx_{1000};  // Used only on the owner thread.
+  std::unordered_map<uint64_t, knet::operate_context> ctxs_{};
 };
 
 }  // namespace knet

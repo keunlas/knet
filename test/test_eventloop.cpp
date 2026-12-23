@@ -42,7 +42,7 @@ void test_single_eventloop_per_thread() {
 
   {
     knet::eventloop loop;
-    assert(loop.thread_check());
+    assert(loop.owner_thread_check());
 
     bool rejected = false;
     try {
@@ -63,7 +63,7 @@ void test_single_eventloop_per_thread() {
   }
 
   knet::eventloop recreated;
-  assert(recreated.thread_check());
+  assert(recreated.owner_thread_check());
 }
 
 void test_thread_ownership_is_enforced() {
@@ -71,17 +71,33 @@ void test_thread_ownership_is_enforced() {
   const auto not_permitted =
       std::make_error_code(std::errc::operation_not_permitted);
 
-  assert(loop.thread_check());
-  loop.thread_assert();
+  assert(loop.owner_thread_check());
+  loop.owner_thread_assert();
+  loop.owner_thread_require();
+  loop.owner_thread_require(nullptr);
+  loop.owner_thread_require("");
+  loop.owner_thread_require("test owner");
   assert(loop.get_sqe() == nullptr);
 
   bool non_owner_thread_check = true;
+  bool owner_thread_require_rejected = false;
   bool run_rejected = false;
   bool get_sqe_rejected = false;
   bool attach_rejected = false;
 
   std::thread worker([&] {
-    non_owner_thread_check = loop.thread_check();
+    non_owner_thread_check = loop.owner_thread_check();
+
+    const auto rejected_with = [&](const char* operation) {
+      try {
+        loop.owner_thread_require(operation);
+      } catch (const std::system_error& error) {
+        return error.code() == not_permitted;
+      }
+      return false;
+    };
+    owner_thread_require_rejected = rejected_with("test owner") &&
+                                    rejected_with(nullptr) && rejected_with("");
 
     try {
       loop.run();
@@ -104,6 +120,7 @@ void test_thread_ownership_is_enforced() {
   worker.join();
 
   assert(!non_owner_thread_check);
+  assert(owner_thread_require_rejected);
   assert(run_rejected);
   assert(get_sqe_rejected);
   assert(attach_rejected);
@@ -255,7 +272,7 @@ void test_queue_in_loop_from_other_thread_wakes_loop() {
     started.wait();
     std::this_thread::sleep_for(kCrossThreadWakeDelay);
     loop.queue_in_loop([&] {
-      assert(loop.thread_check());
+      assert(loop.owner_thread_check());
       worker_callback_ran.store(true, std::memory_order_release);
       loop.stop();
     });
@@ -277,7 +294,7 @@ void test_run_in_loop_dispatches_to_owner_thread() {
   bool immediate = false;
 
   loop.run_in_loop([&] {
-    assert(loop.thread_check());
+    assert(loop.owner_thread_check());
     immediate = true;
   });
   assert(immediate);
@@ -288,7 +305,7 @@ void test_run_in_loop_dispatches_to_owner_thread() {
 
   std::thread producer([&] {
     loop.run_in_loop([&] {
-      assert(loop.thread_check());
+      assert(loop.owner_thread_check());
       callback_thread = std::this_thread::get_id();
       queued = true;
       loop.stop();
@@ -344,7 +361,7 @@ void test_attach_invokes_completion_callbacks() {
     first_id = loop.attach(first_sqe, [&](int res, unsigned flags) {
       assert(res == 0);
       assert((flags & IORING_CQE_F_MORE) == 0);
-      callback_thread_ok = callback_thread_ok && loop.thread_check();
+      callback_thread_ok = callback_thread_ok && loop.owner_thread_check();
       ++completed;
     });
 
@@ -354,7 +371,7 @@ void test_attach_invokes_completion_callbacks() {
     second_id = loop.attach(second_sqe, [&](int res, unsigned flags) {
       assert(res == 0);
       assert((flags & IORING_CQE_F_MORE) == 0);
-      callback_thread_ok = callback_thread_ok && loop.thread_check();
+      callback_thread_ok = callback_thread_ok && loop.owner_thread_check();
       ++completed;
       if (completed == 2) loop.stop();
     });
@@ -399,7 +416,7 @@ void test_multiple_eventloops_on_distinct_threads() {
 
   const auto run_in_thread = [&] {
     knet::eventloop loop;
-    const bool owner_thread = loop.thread_check();
+    const bool owner_thread = loop.owner_thread_check();
 
     started.fetch_add(1, std::memory_order_acq_rel);
     while (started.load(std::memory_order_acquire) < 2) {
@@ -408,7 +425,7 @@ void test_multiple_eventloops_on_distinct_threads() {
 
     bool queued = false;
     loop.queue_in_loop([&] {
-      queued = loop.thread_check();
+      queued = loop.owner_thread_check();
       loop.stop();
     });
     loop.run();

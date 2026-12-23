@@ -58,7 +58,7 @@ eventloop::eventloop(unsigned int uring_qd, unsigned int flags)
 
 eventloop::~eventloop() {
   assert(!running_.load(std::memory_order_acquire));
-  const bool on_owner_thread = thread_check();
+  const bool on_owner_thread = owner_thread_check();
   assert(on_owner_thread);
   if (!on_owner_thread) std::terminate();
 
@@ -68,7 +68,7 @@ eventloop::~eventloop() {
 }
 
 void eventloop::run() {
-  require_owner_thread("eventloop::run called from non-owner thread");
+  owner_thread_require("eventloop::run called from non-owner thread");
 
   if (running_.exchange(true, std::memory_order_acq_rel)) {
     throw std::system_error(EALREADY, std::generic_category());
@@ -141,7 +141,7 @@ void eventloop::stop() {
 }
 
 void eventloop::run_in_loop(std::function<void()> cb) {
-  if (thread_check()) {
+  if (owner_thread_check()) {
     cb();
   } else {
     queue_in_loop(std::move(cb));
@@ -153,11 +153,25 @@ void eventloop::queue_in_loop(std::function<void()> cb) {
     std::lock_guard<std::mutex> guard(pendings_mutex_);
     pendings_.push_back(std::move(cb));
   }
-  if (!thread_check() || calling_pendings_ ||
+  if (!owner_thread_check() || calling_pendings_ ||
       !running_.load(std::memory_order_acquire)) {
     wakeup();
   }
 }
+
+void eventloop::owner_thread_require(const char* operation) {
+  if (owner_thread_check()) return;
+
+  const auto error = std::make_error_code(std::errc::operation_not_permitted);
+  if (operation == nullptr || operation[0] == '\0') {
+    throw std::system_error(error);
+  }
+  throw std::system_error(error, operation);
+}
+
+bool eventloop::owner_thread_check() { return check_this_thread_loop(); }
+
+void eventloop::owner_thread_assert() { assert(check_this_thread_loop()); }
 
 void eventloop::cancel_operation(uint64_t ctx_idx) {
   queue_in_loop([this, ctx_idx]() {
@@ -169,7 +183,7 @@ void eventloop::cancel_operation(uint64_t ctx_idx) {
 }
 
 struct io_uring_sqe* eventloop::get_sqe() {
-  require_owner_thread("eventloop::get_sqe called from non-owner thread");
+  owner_thread_require("eventloop::get_sqe called from non-owner thread");
   if (!running_.load(std::memory_order_acquire) ||
       stop_requested_.load(std::memory_order_acquire)) {
     return nullptr;
@@ -190,7 +204,7 @@ struct io_uring_sqe* eventloop::get_sqe() {
 
 uint64_t eventloop::attach(struct io_uring_sqe* sqe,
                            std::function<void(int res, unsigned flags)> done) {
-  require_owner_thread("eventloop::attach called from non-owner thread");
+  owner_thread_require("eventloop::attach called from non-owner thread");
 
   uint64_t ctx_idx = next_ctx_idx_++;
   knet::operate_context ctx(std::move(done));
@@ -201,10 +215,6 @@ uint64_t eventloop::attach(struct io_uring_sqe* sqe,
   io_uring_sqe_set_data64(sqe, ctx_idx);
   return ctx_idx;
 }
-
-bool eventloop::thread_check() { return check_this_thread_loop(); }
-
-void eventloop::thread_assert() { assert(check_this_thread_loop()); }
 
 std::exception_ptr eventloop::dispatch_cqes(std::exception_ptr error) {
   struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
@@ -353,12 +363,5 @@ eventloop*& eventloop::this_thread_loop() {
 }
 
 bool eventloop::check_this_thread_loop() { return this_thread_loop() == this; }
-
-void eventloop::require_owner_thread(const char* operation) {
-  if (!thread_check()) {
-    throw std::system_error(
-        std::make_error_code(std::errc::operation_not_permitted), operation);
-  }
-}
 
 }  // namespace knet
