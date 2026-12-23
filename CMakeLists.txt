@@ -42,7 +42,6 @@ target_sources(knet PUBLIC
   include/knet/resolver.h
   include/knet/socket.h
   include/knet/socket_message.h
-  include/knet/tcp/acceptor.h
 )
 
 # Build tests
