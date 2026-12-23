@@ -19,6 +19,7 @@ pkg_check_modules(liburing REQUIRED IMPORTED_TARGET liburing)
 # Project Target
 add_library(knet
   src/knet/endpoint.cpp
+  src/knet/eventloop.cpp
   src/knet/resolver.cpp
   src/knet/socket.cpp
 )
