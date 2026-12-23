@@ -2,78 +2,79 @@
 #define KNET_EVENTLOOP_H_
 
 #include <liburing.h>
-#include <sys/eventfd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
 namespace knet {
 
-/**
- * @brief Stores the completion callback for an in-flight io_uring operation.
- */
-struct operate_context {
-  /// Callback invoked with the CQE result and flags on the owner thread.
-  std::function<void(int res, unsigned flags)> done;
+using request_id = uint64_t;
+using prepare_fn = std::function<void(struct io_uring_sqe*)>;
+using complete_fn = std::function<void(int res, unsigned flags)>;
 
-  /**
-   * @brief Construct a context with the given completion callback.
-   *
-   * @param cb Callback to invoke when the associated request completes.
-   */
-  operate_context(std::function<void(int res, unsigned flags)> cb);
-
-  /**
-   * @brief Construct an empty context with no completion callback.
-   */
-  operate_context();
+using timer_clock = std::chrono::steady_clock;
+struct timer_entry {
+  std::chrono::nanoseconds interval{0};  // 0 for One-Shot
+  std::function<void()> callback;
+};
+using timer_id = std::weak_ptr<timer_entry>;
+using timer_key = std::pair<timer_clock::time_point, timer_id>;
+struct timer_key_less {
+  bool operator()(const timer_key& lhs, const timer_key& rhs) const noexcept {
+    if (lhs.first != rhs.first) return lhs.first < rhs.first;
+    return std::owner_less<timer_id>{}(lhs.second, rhs.second);
+  }
 };
 
 /**
  * @brief Single-threaded io_uring event loop with cross-thread task queueing.
  *
  * An `eventloop` creates and owns an io_uring instance configured with
- * `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`, plus an internal
- * eventfd used to wake the owner thread. The loop is bound to the thread that
- * constructs it, and only one `eventloop` may be active on a thread at a time.
+ * `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`, plus internal
+ * eventfd and timerfd descriptors for wakeup and timer scheduling. The loop is
+ * bound to the thread that constructs it, and only one `eventloop` may be
+ * active on a thread at a time.
  *
- * Owner-thread operations (`run()`, `get_sqe()`, and `attach()`) must be
- * called from the constructing thread. Cross-thread operations
- * (`run_in_loop()`, `queue_in_loop()`, `stop()`, and `cancel_operation()`)
- * may be called from any thread.
+ * Owner-thread operations (`run()`, `submit()`, `cancel()`, `run_at()`,
+ * `run_after()`, `run_every()`, and `cancel_timer()`) must be called from the
+ * constructing thread. Cross-thread operations (`dispatch()`, `post()`, and
+ * `stop()`) may be called from any thread and take effect on the owner
+ * thread's next loop iteration.
  *
- * All callbacks execute on the owner thread. Pending and attached completion
- * callbacks are dispatched from `run()`. If such a callback throws, the loop
- * stops accepting new work, cancels and drains in-flight requests, and
- * rethrows the first captured exception from `run()`. A loop may be run again
- * after `run()` returns.
+ * All callbacks execute on the owner thread. Pending callbacks and io_uring
+ * completion callbacks are dispatched from `run()`. If such a callback throws,
+ * the loop stops accepting new work and rethrows the first captured exception
+ * from `run()`. A loop may be run again after `run()` returns.
  */
 class eventloop {
  public:
   /**
    * @brief Construct an event loop bound to the current thread.
    *
-   * Opens the internal wake eventfd and initializes an io_uring instance with
-   * `uring_qd` entries and the requested setup flags combined with
-   * `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`.
+   * Creates the internal wake eventfd and timerfd and initializes an io_uring
+   * instance with `uring_qd` entries and the requested setup flags combined
+   * with `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`.
    *
    * @param uring_qd Submission queue depth for the io_uring instance.
    * @param flags Additional `io_uring_queue_init()` setup flags.
    * @throws std::system_error if this thread already has an event loop
-   *         (`EALREADY`), if creating the eventfd fails, or if
+   *         (`EALREADY`), if creating the eventfd or timerfd fails, or if
    *         `io_uring_queue_init()` fails.
    * @note The event loop is bound to the constructing thread.
    */
   eventloop(unsigned int uring_qd = 256, unsigned int flags = 0);
 
   /**
-   * @brief Destroy the event loop and release its io_uring and eventfd
-   *        resources.
+   * @brief Destroy the event loop and release its io_uring, eventfd, and
+   *        timerfd resources.
    *
    * Any queued callbacks that have not run are discarded.
    *
@@ -105,21 +106,23 @@ class eventloop {
   /**
    * @brief Run the event loop on the owner thread until stopped.
    *
-   * Submits queued SQEs, waits for completions, dispatches completion
-   * callbacks, and executes callbacks queued through `queue_in_loop()` or
-   * `run_in_loop()`.
+   * Submits prepared SQEs, waits for io_uring completions, dispatches
+   * completion callbacks, and executes callbacks queued through
+   * `post()` or `dispatch()`.
    *
    * `run()` returns after `stop()` is requested. If `stop()` was called before
    * entering `run()`, that pending stop request is consumed and this call
-   * returns immediately. Before returning, the loop cancels and drains all
-   * in-flight requests and resets its state so it can be run again.
+   * returns immediately. Before returning, the loop resets its state so it can
+   * be run again. Pending timers are discarded when this function returns,
+   * including when it returns because a callback threw an exception. Callbacks
+   * queued through `post()` remain queued for the next `run()` call.
    *
    * @throws std::system_error if called from a non-owner thread
-   *         (`operation_not_permitted`), if the loop is already running
+   *         (`operation_not_permitted`) or if the loop is already running
    *         (`EALREADY`), or if an internal io_uring operation fails.
-   * @note Any exception thrown by a pending or attached-completion callback is
-   *       rethrown from `run()` after cleanup. Reentrant calls to `run()` from
-   *       a callback are rejected with `EALREADY`.
+   * @note Any exception thrown by a pending, completion, or timer callback is
+   *       rethrown from `run()`. Reentrant calls to `run()` from a callback are
+   *       rejected with `EALREADY`.
    */
   void run();
 
@@ -127,8 +130,8 @@ class eventloop {
    * @brief Request that `run()` exit and wake the event loop.
    *
    * This method is thread-safe and does not block waiting for `run()` to
-   * return. It may be called from a callback or from another thread while the
-   * owner thread is blocked waiting for completions.
+   * return. It may be called from a callback or from another thread. The stop
+   * request is observed on the owner thread's next loop iteration.
    *
    * @throws std::system_error if writing the internal wake eventfd fails with
    *         an error other than `EINTR` or `EAGAIN`.
@@ -149,39 +152,110 @@ class eventloop {
    * @param cb Callback to execute on the owner thread.
    * @note Exceptions thrown by `cb` propagate directly to the caller when
    *       invoked on the owner thread; when queued from another thread, they
-   *       are rethrown by `run()` after cleanup.
+   *       are rethrown by `run()`.
    */
-  void run_in_loop(std::function<void()> cb);
+  void dispatch(std::function<void()> cb);
 
   /**
    * @brief Queue a callback to execute on the owner thread.
    *
    * This method is thread-safe and never executes `cb` synchronously. Queued
    * callbacks are invoked in FIFO order on the owner thread during `run()`.
-   * The loop is woken when necessary, and callbacks queued while the loop is
-   * stopped are retained for the next `run()` call.
+   * Queued callbacks are picked up on the owner thread's next loop iteration
+   * and those queued while the loop is stopped are retained for the next
+   * `run()` call. The loop is woken when a callback is queued.
    *
    * @param cb Callback to execute on the owner thread.
-   * @throws std::system_error if waking the internal eventfd fails with an
-   *         error other than `EINTR` or `EAGAIN`.
+   * @throws std::system_error if writing the internal wake eventfd fails with
+   *         an error other than `EINTR` or `EAGAIN`.
    * @note Callbacks queued while a pending-callback batch is running are
    *       deferred to a subsequent loop iteration.
    */
-  void queue_in_loop(std::function<void()> cb);
+  void post(std::function<void()> cb);
+
+  /**
+   * @brief Submit an io_uring operation from the owner thread.
+   *
+   * @param prep Callback that prepares the SQE.
+   * @param complete Completion callback invoked with the CQE result and flags.
+   *        May be empty. For multishot requests (`IORING_CQE_F_MORE`), the
+   *        callback is retained and invoked for every completion.
+   * @return Unique request ID that can be passed to `cancel()`.
+   * @throws std::system_error if called from a non-owner thread, during
+   *         pending I/O cleanup, or if flushing the submission queue fails.
+   * @throws std::runtime_error if the SQ or request ID space is exhausted.
+   */
+  request_id submit(prepare_fn prep, complete_fn complete);
 
   /**
    * @brief Asynchronously request cancellation of an in-flight operation.
    *
-   * Queues an `IORING_OP_ASYNC_CANCEL` request matched by the context ID
-   * returned from `attach()`. This method is thread-safe and wakes the loop
-   * when necessary, but it does not wait for the cancellation to complete.
-   *
-   * @param ctx_idx Context ID of the operation to cancel.
-   * @note Canceling an unknown or already completed context ID is ignored.
-   * @throws std::system_error if waking the internal eventfd fails with an
-   *         error other than `EINTR` or `EAGAIN`.
+   * @param id Request ID returned by `submit()`.
+   * @note Canceling an unknown or already completed ID is ignored.
    */
-  void cancel_operation(uint64_t ctx_idx);
+  void cancel(request_id id);
+
+  /**
+   * @brief Schedule a one-shot callback at an absolute monotonic time point.
+   *
+   * Must be called from the owner thread. A deadline in the past fires as soon
+   * as the loop processes timers.
+   *
+   * @param deadline Absolute `timer_clock` deadline.
+   * @param cb Callback invoked on the owner thread.
+   * @return Handle that expires when the timer fires or is canceled.
+   * @throws std::invalid_argument if `deadline` exceeds the timerfd range.
+   * @throws std::system_error if called from a non-owner thread, during
+   *         pending I/O cleanup, or if timerfd synchronization fails.
+   * @throws std::runtime_error if the timer cannot be inserted.
+   */
+  timer_id run_at(timer_clock::time_point deadline, std::function<void()> cb);
+
+  /**
+   * @brief Schedule a one-shot callback after a relative delay.
+   *
+   * Must be called from the owner thread.
+   *
+   * @param delay Non-negative delay.
+   * @param cb Callback invoked on the owner thread.
+   * @return Handle that expires when the timer fires or is canceled.
+   * @throws std::invalid_argument if `delay` is negative or overflows the
+   *         monotonic clock.
+   * @throws std::system_error if called from a non-owner thread, during
+   *         pending I/O cleanup, or if timerfd synchronization fails.
+   * @throws std::runtime_error if the timer cannot be inserted.
+   */
+  timer_id run_after(std::chrono::nanoseconds delay, std::function<void()> cb);
+
+  /**
+   * @brief Schedule a recurring callback at a fixed interval.
+   *
+   * Must be called from the owner thread. The first callback fires after
+   * `interval`. Missed periods are skipped rather than burst-dispatched.
+   *
+   * @param interval Strictly positive repeating interval.
+   * @param cb Callback invoked on the owner thread until canceled or the loop
+   *        exits.
+   * @return Handle that expires when the timer is canceled or discarded.
+   * @throws std::invalid_argument if `interval` is not positive or overflows
+   *         the monotonic clock.
+   * @throws std::system_error if called from a non-owner thread, during
+   *         pending I/O cleanup, or if timerfd synchronization fails.
+   * @throws std::runtime_error if the timer cannot be inserted.
+   */
+  timer_id run_every(std::chrono::nanoseconds interval,
+                     std::function<void()> cb);
+
+  /**
+   * @brief Cancel a scheduled timer.
+   *
+   * Must be called from the owner thread. Canceling an unknown or already
+   * expired timer is ignored.
+   *
+   * @param id Timer handle returned by `run_at()`, `run_after()`, or
+   *        `run_every()`.
+   */
+  void cancel_timer(timer_id id);
 
   /**
    * @brief Check whether the event loop is currently running.
@@ -208,50 +282,6 @@ class eventloop {
   bool is_stop_requested() const noexcept {
     return stop_requested_.load(std::memory_order_acquire);
   }
-
-  /**
-   * @brief Acquire a submission queue entry from the underlying io_uring.
-   *
-   * Must be called from the owner thread while the loop is running. The
-   * returned SQE must be prepared and registered with `attach()` before it is
-   * submitted; `attach()` assigns the `user_data` value used to dispatch the
-   * completion. If the submission queue is full, this method attempts one
-   * internal `io_uring_submit()` to make room.
-   *
-   * @return A pointer to an available SQE, or `nullptr` if the loop is not
-   *         running or `stop()` has been requested.
-   * @throws std::system_error if called from a non-owner thread
-   *         (`operation_not_permitted`) or if flushing the submission queue
-   *         fails.
-   * @throws std::runtime_error if no SQE can be obtained after flushing.
-   * @warning The caller must not overwrite `sqe->user_data` after calling
-   *          `attach()`, and any buffer referenced by the SQE must remain
-   *          valid until the request completes.
-   */
-  struct io_uring_sqe* get_sqe();
-
-  /**
-   * @brief Register a completion callback for a prepared SQE.
-   *
-   * Allocates a unique context ID, stores `done`, and writes the ID into
-   * `sqe->user_data` so the completion can be routed back on the owner thread.
-   * Must be called from the owner thread with a non-null SQE obtained from
-   * `get_sqe()` before that SQE is submitted.
-   *
-   * @param sqe Prepared SQE that has not yet been submitted.
-   * @param done Completion callback receiving the CQE `res` and `flags`. May
-   *        be empty to discard the completion.
-   * @return Unique context ID that can be passed to `cancel_operation()`.
-   * @throws std::system_error if called from a non-owner thread
-   *         (`operation_not_permitted`).
-   * @throws std::runtime_error if the context ID space is exhausted.
-   * @note `done` runs on the owner thread. For multishot requests
-   *       (`IORING_CQE_F_MORE`), the context is retained and `done` is invoked
-   *       for every completion. Exceptions thrown by `done` are rethrown by
-   *       `run()` after cleanup.
-   */
-  uint64_t attach(struct io_uring_sqe* sqe,
-                  std::function<void(int res, unsigned flags)> done);
 
   /**
    * @brief Check whether the current thread owns this event loop.
@@ -283,19 +313,28 @@ class eventloop {
   void owner_thread_assert();
 
  private:
-  std::exception_ptr dispatch_cqes(std::exception_ptr error);
+  static eventloop*& this_thread_loop();
+  bool check_this_thread_loop_is_me();
+  bool check_this_thread_loop_is_null();
+  void require_this_thread_loop_is_null(const char* operation = nullptr);
 
-  std::exception_ptr dispatch(struct io_uring_cqe* cqe);
+  void call_pendings();
 
   void wakeup();
-  void init_wakeup();
-  void cancel_all_prep();
-  void cleanup(std::exception_ptr& error);
-  int submit_sqes();
-  bool has_pending_ctxs();
+  void arm_wakeup();
 
-  static eventloop*& this_thread_loop();
-  bool check_this_thread_loop();
+  void arm_timer();
+  void sync_timerfd();
+  void process_expired_timer(timer_clock::time_point now);
+  timer_id schedule_timer(timer_clock::time_point deadline,
+                          std::chrono::nanoseconds interval,
+                          std::function<void()> cb);
+
+  struct io_uring_sqe* get_uring_sqe();
+  std::exception_ptr conduct_uring_cqe(std::exception_ptr exception);
+  std::exception_ptr clean_uring_pending_io(std::exception_ptr exception);
+  bool has_uring_pending_io() const;
+  request_id next_request_id();
 
  private:
   unsigned int qd_;
@@ -305,16 +344,29 @@ class eventloop {
   std::atomic_bool running_{false};
   std::atomic_bool stop_requested_{false};
 
-  int wakefd_{-1};
-  eventfd_t wakebuf_{};
-
-  bool calling_pendings_{false};  // Accessed only on the owner thread.
+  bool calling_pendings{false};
   std::mutex pendings_mutex_{};
   std::vector<std::function<void()>> pendings_{};
 
-  // Reserved idx range [0, 999]
-  uint64_t next_ctx_idx_{1000};  // Used only on the owner thread.
-  std::unordered_map<uint64_t, knet::operate_context> ctxs_{};
+  // IDs [0, 999] are reserved for internal operations.
+  request_id next_request_id_{1000};
+  std::unordered_map<request_id, complete_fn> completions_{};
+
+  // cancel and clean
+  static constexpr request_id kCancelRequestId{0};
+  uint32_t pending_internal_cancels_{0};
+  bool cleaning_up_{false};
+
+  // wakeup
+  static constexpr request_id kWakeupRequestId{1};
+  int wake_fd_{-1};
+  uint64_t wakefd_value_{0};
+
+  // timer
+  static constexpr request_id kTimerRequestId{2};
+  int timer_fd_{-1};
+  uint64_t timerfd_value_{0};
+  std::map<timer_key, std::shared_ptr<timer_entry>, timer_key_less> timers_;
 };
 
 }  // namespace knet

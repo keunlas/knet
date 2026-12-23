@@ -2,13 +2,12 @@
 #error "test_eventloop.cpp must be compiled with assertions enabled"
 #endif
 
-#include <liburing.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
-#include <cstdint>
 #include <future>
 #include <stdexcept>
 #include <string_view>
@@ -29,16 +28,14 @@ static_assert(!std::is_copy_assignable_v<knet::eventloop>);
 static_assert(!std::is_move_constructible_v<knet::eventloop>);
 static_assert(!std::is_move_assignable_v<knet::eventloop>);
 
-template <typename T>
-concept has_public_wakeup = requires(T& loop) { loop.wakeup(); };
-
-static_assert(!has_public_wakeup<knet::eventloop>);
-
-constexpr auto kCrossThreadWakeDelay = 20ms;
-constexpr auto kWakeupBudget = 3s;
+constexpr auto kCrossThreadDelay = 20ms;
+constexpr auto kRunBudget = 3s;
+constexpr auto kTimerShortDelay = 5ms;
+constexpr auto kTimerLongDelay = 40ms;
+constexpr auto kTimerStopDelay = 10ms;
 
 void test_single_eventloop_per_thread() {
-  const std::error_code already_exists(EALREADY, std::system_category());
+  const std::error_code already_exists(EALREADY, std::generic_category());
 
   {
     knet::eventloop loop;
@@ -54,7 +51,7 @@ void test_single_eventloop_per_thread() {
     assert(rejected);
 
     bool ran = false;
-    loop.queue_in_loop([&] {
+    loop.post([&] {
       ran = true;
       loop.stop();
     });
@@ -77,13 +74,10 @@ void test_thread_ownership_is_enforced() {
   loop.owner_thread_require(nullptr);
   loop.owner_thread_require("");
   loop.owner_thread_require("test owner");
-  assert(loop.get_sqe() == nullptr);
 
   bool non_owner_thread_check = true;
   bool owner_thread_require_rejected = false;
   bool run_rejected = false;
-  bool get_sqe_rejected = false;
-  bool attach_rejected = false;
 
   std::thread worker([&] {
     non_owner_thread_check = loop.owner_thread_check();
@@ -104,29 +98,15 @@ void test_thread_ownership_is_enforced() {
     } catch (const std::system_error& error) {
       run_rejected = error.code() == not_permitted;
     }
-
-    try {
-      (void)loop.get_sqe();
-    } catch (const std::system_error& error) {
-      get_sqe_rejected = error.code() == not_permitted;
-    }
-
-    try {
-      loop.attach(nullptr, [](int, unsigned) {});
-    } catch (const std::system_error& error) {
-      attach_rejected = error.code() == not_permitted;
-    }
   });
   worker.join();
 
   assert(!non_owner_thread_check);
   assert(owner_thread_require_rejected);
   assert(run_rejected);
-  assert(get_sqe_rejected);
-  assert(attach_rejected);
 
   bool loop_still_works = false;
-  loop.queue_in_loop([&] {
+  loop.post([&] {
     loop_still_works = true;
     loop.stop();
   });
@@ -138,7 +118,7 @@ void test_duplicate_run_is_rejected() {
   knet::eventloop loop;
   bool rejected = false;
 
-  loop.queue_in_loop([&] {
+  loop.post([&] {
     try {
       loop.run();
     } catch (const std::system_error& error) {
@@ -158,7 +138,7 @@ void test_stop_before_run_consumes_stop_request() {
   bool ran_on_next_run = false;
 
   loop.stop();
-  loop.queue_in_loop([&] {
+  loop.post([&] {
     ran_on_skipped_run = true;
     ran_on_next_run = true;
     loop.stop();
@@ -179,7 +159,7 @@ void test_running_and_stop_requested_queries() {
   assert(!loop.is_stop_requested());
 
   bool active_before_stop = false;
-  loop.queue_in_loop([&] {
+  loop.post([&] {
     active_before_stop = loop.is_running() && !loop.is_stop_requested();
     loop.stop();
   });
@@ -198,33 +178,33 @@ void test_running_and_stop_requested_queries() {
   assert(!loop.is_stop_requested());
 }
 
-void test_stop_from_other_thread_wakes_loop() {
+void test_stop_from_other_thread() {
   knet::eventloop loop;
   std::promise<void> entered_loop;
   auto entered = entered_loop.get_future();
 
   std::thread stopper([&, entered = std::move(entered)]() mutable {
     entered.wait();
-    std::this_thread::sleep_for(kCrossThreadWakeDelay);
+    std::this_thread::sleep_for(kCrossThreadDelay);
     loop.stop();
   });
 
-  loop.queue_in_loop([&] { entered_loop.set_value(); });
+  loop.post([&] { entered_loop.set_value(); });
 
   const auto start = std::chrono::steady_clock::now();
   loop.run();
   const auto elapsed = std::chrono::steady_clock::now() - start;
   stopper.join();
 
-  assert(elapsed < kWakeupBudget);
+  assert(elapsed < kRunBudget);
 }
 
-void test_queue_in_loop_preserves_fifo_order() {
+void test_post_preserves_fifo_order() {
   knet::eventloop loop;
   std::vector<int> order;
 
   for (int i = 1; i <= 3; ++i) {
-    loop.queue_in_loop([&, i] {
+    loop.post([&, i] {
       order.push_back(i);
       if (i == 3) loop.stop();
     });
@@ -235,19 +215,19 @@ void test_queue_in_loop_preserves_fifo_order() {
   loop.run();
   const auto elapsed = std::chrono::steady_clock::now() - start;
 
-  assert(elapsed < kWakeupBudget);
+  assert(elapsed < kRunBudget);
   assert((order == std::vector<int>{1, 2, 3}));
 }
 
-void test_queue_in_loop_from_callback_requeues() {
+void test_post_from_callback_requeues() {
   knet::eventloop loop;
   std::vector<int> order;
 
-  loop.queue_in_loop([&] {
+  loop.post([&] {
     order.push_back(1);
-    loop.queue_in_loop([&] {
+    loop.post([&] {
       order.push_back(2);
-      loop.queue_in_loop([&] {
+      loop.post([&] {
         order.push_back(3);
         loop.stop();
       });
@@ -258,11 +238,11 @@ void test_queue_in_loop_from_callback_requeues() {
   loop.run();
   const auto elapsed = std::chrono::steady_clock::now() - start;
 
-  assert(elapsed < kWakeupBudget);
+  assert(elapsed < kRunBudget);
   assert((order == std::vector<int>{1, 2, 3}));
 }
 
-void test_queue_in_loop_from_other_thread_wakes_loop() {
+void test_post_from_other_thread() {
   knet::eventloop loop;
   std::promise<void> loop_started;
   auto started = loop_started.get_future();
@@ -270,30 +250,30 @@ void test_queue_in_loop_from_other_thread_wakes_loop() {
 
   std::thread producer([&, started = std::move(started)]() mutable {
     started.wait();
-    std::this_thread::sleep_for(kCrossThreadWakeDelay);
-    loop.queue_in_loop([&] {
+    std::this_thread::sleep_for(kCrossThreadDelay);
+    loop.post([&] {
       assert(loop.owner_thread_check());
       worker_callback_ran.store(true, std::memory_order_release);
       loop.stop();
     });
   });
 
-  loop.queue_in_loop([&] { loop_started.set_value(); });
+  loop.post([&] { loop_started.set_value(); });
 
   const auto start = std::chrono::steady_clock::now();
   loop.run();
   const auto elapsed = std::chrono::steady_clock::now() - start;
   producer.join();
 
-  assert(elapsed < kWakeupBudget);
+  assert(elapsed < kRunBudget);
   assert(worker_callback_ran.load(std::memory_order_acquire));
 }
 
-void test_run_in_loop_dispatches_to_owner_thread() {
+void test_dispatch_to_owner_thread() {
   knet::eventloop loop;
   bool immediate = false;
 
-  loop.run_in_loop([&] {
+  loop.dispatch([&] {
     assert(loop.owner_thread_check());
     immediate = true;
   });
@@ -304,7 +284,7 @@ void test_run_in_loop_dispatches_to_owner_thread() {
   bool queued = false;
 
   std::thread producer([&] {
-    loop.run_in_loop([&] {
+    loop.dispatch([&] {
       assert(loop.owner_thread_check());
       callback_thread = std::this_thread::get_id();
       queued = true;
@@ -324,9 +304,8 @@ void test_pending_callback_exception_propagates_and_recovers() {
   bool second_pending_ran = false;
   bool recovered = false;
 
-  loop.queue_in_loop(
-      [] { throw std::runtime_error("pending callback failure"); });
-  loop.queue_in_loop([&] { second_pending_ran = true; });
+  loop.post([] { throw std::runtime_error("pending callback failure"); });
+  loop.post([&] { second_pending_ran = true; });
 
   bool caught = false;
   try {
@@ -339,7 +318,7 @@ void test_pending_callback_exception_propagates_and_recovers() {
   assert(caught);
   assert(!second_pending_ran);
 
-  loop.queue_in_loop([&] {
+  loop.post([&] {
     recovered = true;
     loop.stop();
   });
@@ -347,64 +326,300 @@ void test_pending_callback_exception_propagates_and_recovers() {
   assert(recovered);
 }
 
-void test_attach_invokes_completion_callbacks() {
+void test_submit_invokes_completion() {
   knet::eventloop loop;
-  std::uint64_t first_id = 0;
-  std::uint64_t second_id = 0;
-  int completed = 0;
-  bool callback_thread_ok = true;
+  bool callback_ran = false;
+  knet::request_id id = 0;
 
-  loop.queue_in_loop([&] {
-    auto* first_sqe = loop.get_sqe();
-    assert(first_sqe != nullptr);
-    io_uring_prep_nop(first_sqe);
-    first_id = loop.attach(first_sqe, [&](int res, unsigned flags) {
-      assert(res == 0);
-      assert((flags & IORING_CQE_F_MORE) == 0);
-      callback_thread_ok = callback_thread_ok && loop.owner_thread_check();
-      ++completed;
-    });
-
-    auto* second_sqe = loop.get_sqe();
-    assert(second_sqe != nullptr);
-    io_uring_prep_nop(second_sqe);
-    second_id = loop.attach(second_sqe, [&](int res, unsigned flags) {
-      assert(res == 0);
-      assert((flags & IORING_CQE_F_MORE) == 0);
-      callback_thread_ok = callback_thread_ok && loop.owner_thread_check();
-      ++completed;
-      if (completed == 2) loop.stop();
-    });
+  loop.post([&] {
+    id = loop.submit([](struct io_uring_sqe* sqe) { io_uring_prep_nop(sqe); },
+                     [&](int res, unsigned flags) {
+                       assert(loop.owner_thread_check());
+                       assert(res == 0);
+                       assert((flags & IORING_CQE_F_MORE) == 0);
+                       callback_ran = true;
+                       loop.stop();
+                     });
   });
 
   loop.run();
 
-  assert(first_id != second_id);
-  assert(completed == 2);
-  assert(callback_thread_ok);
+  assert(id >= 1000);
+  assert(callback_ran);
 }
 
-void test_cancel_operation_ignores_unknown_id() {
+void test_timer_owner_thread_is_enforced() {
   knet::eventloop loop;
-  bool completed = false;
+  const auto not_permitted =
+      std::make_error_code(std::errc::operation_not_permitted);
+  std::atomic_bool rejected{false};
 
-  loop.queue_in_loop([&] {
-    loop.cancel_operation(1);
-    loop.queue_in_loop([&] {
-      completed = true;
+  std::thread worker([&] {
+    const auto expect_rejected = [&](auto&& operation) {
+      try {
+        operation();
+      } catch (const std::system_error& error) {
+        return error.code() == not_permitted;
+      }
+      return false;
+    };
+
+    const bool all_rejected =
+        expect_rejected(
+            [&] { (void)loop.run_at(knet::timer_clock::now(), [] {}); }) &&
+        expect_rejected([&] { (void)loop.run_after(0ns, [] {}); }) &&
+        expect_rejected([&] { (void)loop.run_every(1ns, [] {}); }) &&
+        expect_rejected([&] { loop.cancel_timer(knet::timer_id{}); });
+
+    rejected.store(all_rejected, std::memory_order_release);
+  });
+  worker.join();
+
+  assert(rejected.load(std::memory_order_acquire));
+}
+
+void test_timer_validation() {
+  knet::eventloop loop;
+
+  const auto expect_invalid_argument = [](auto&& operation) {
+    bool rejected = false;
+    try {
+      operation();
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    assert(rejected);
+  };
+
+  expect_invalid_argument([&] { (void)loop.run_after(-1ns, [] {}); });
+  expect_invalid_argument(
+      [&] { (void)loop.run_after(std::chrono::nanoseconds::max(), [] {}); });
+  expect_invalid_argument([&] { (void)loop.run_every(0ns, [] {}); });
+  expect_invalid_argument([&] { (void)loop.run_every(-1ns, [] {}); });
+  expect_invalid_argument(
+      [&] { (void)loop.run_every(std::chrono::nanoseconds::max(), [] {}); });
+
+  bool recovered = false;
+  loop.run_after(1ms, [&] {
+    recovered = true;
+    loop.stop();
+  });
+  loop.run();
+  assert(recovered);
+}
+
+void test_timer_after_and_at() {
+  {
+    knet::eventloop loop;
+    std::vector<int> order;
+
+    loop.run_after(kTimerLongDelay, [&] {
+      assert(loop.owner_thread_check());
+      order.push_back(1);
       loop.stop();
     });
-  });
+    loop.run_after(kTimerShortDelay, [&] {
+      assert(loop.owner_thread_check());
+      order.push_back(0);
+    });
 
-  loop.run();
-  assert(completed);
+    const auto start = std::chrono::steady_clock::now();
+    loop.run();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    assert(elapsed < kRunBudget);
+    assert((order == std::vector<int>{0, 1}));
+  }
+
+  {
+    knet::eventloop loop;
+    bool fired = false;
+
+    loop.run_at(knet::timer_clock::now() - 1ms, [&] {
+      assert(loop.owner_thread_check());
+      fired = true;
+      loop.stop();
+    });
+
+    const auto start = std::chrono::steady_clock::now();
+    loop.run();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    assert(elapsed < kRunBudget);
+    assert(fired);
+  }
+}
+
+void test_timer_every_and_cancel() {
+  {
+    knet::eventloop loop;
+    knet::timer_id repeating;
+    int ticks = 0;
+
+    repeating = loop.run_every(kTimerShortDelay, [&] {
+      assert(loop.owner_thread_check());
+      ++ticks;
+      if (ticks == 2) {
+        loop.cancel_timer(repeating);
+        loop.run_after(kTimerStopDelay, [&] { loop.stop(); });
+      }
+    });
+
+    const auto start = std::chrono::steady_clock::now();
+    loop.run();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    assert(elapsed < kRunBudget);
+    assert(ticks == 2);
+  }
+
+  {
+    knet::eventloop loop;
+    bool fired = false;
+    const auto id = loop.run_after(1s, [&] { fired = true; });
+
+    loop.cancel_timer(id);
+    assert(id.expired());
+
+    loop.run_after(kTimerShortDelay, [&] { loop.stop(); });
+    loop.run();
+    assert(!fired);
+  }
+}
+
+void test_timer_cleanup_on_stop_and_exception() {
+  {
+    knet::eventloop loop;
+    bool fired = false;
+    const auto id = loop.run_after(1s, [&] { fired = true; });
+
+    loop.post([&] { loop.stop(); });
+    loop.run();
+
+    assert(!fired);
+    assert(id.expired());
+  }
+
+  {
+    knet::eventloop loop;
+    bool fired = false;
+    const auto id = loop.run_after(1s, [&] { fired = true; });
+
+    loop.post([] { throw std::runtime_error("cleanup failure"); });
+
+    bool caught = false;
+    try {
+      loop.run();
+    } catch (const std::runtime_error& error) {
+      caught = true;
+      assert(std::string_view(error.what()) == "cleanup failure");
+    }
+
+    assert(caught);
+    assert(!fired);
+    assert(id.expired());
+
+    bool recovered = false;
+    loop.run_after(1ms, [&] {
+      recovered = true;
+      loop.stop();
+    });
+    loop.run();
+    assert(recovered);
+  }
+
+  {
+    knet::eventloop loop;
+    bool later_fired = false;
+    const auto later =
+        loop.run_after(kTimerLongDelay, [&] { later_fired = true; });
+
+    loop.run_after(1ms, [] { throw std::runtime_error("timer failure"); });
+
+    bool caught = false;
+    try {
+      loop.run();
+    } catch (const std::runtime_error& error) {
+      caught = true;
+      assert(std::string_view(error.what()) == "timer failure");
+    }
+
+    assert(caught);
+    assert(!later_fired);
+    assert(later.expired());
+  }
+
+  {
+    knet::eventloop loop;
+    loop.stop();
+
+    bool fired = false;
+    const auto id = loop.run_after(1s, [&] { fired = true; });
+    loop.run();
+
+    assert(!fired);
+    assert(id.expired());
+  }
+}
+
+void test_timer_scheduling_rejected_during_cleanup() {
+  int fds[2];
+  assert(::pipe(fds) == 0);
+
+  {
+    knet::eventloop loop;
+    char byte = 0;
+    bool rejected = false;
+
+    loop.post([&] {
+      loop.submit(
+          [&](struct io_uring_sqe* sqe) {
+            io_uring_prep_read(sqe, fds[0], &byte, sizeof(byte), 0);
+          },
+          [&](int res, unsigned /*flags*/) {
+            assert(res == -ECANCELED);
+
+            const auto expect_rejected = [&](auto&& operation) {
+              try {
+                operation();
+              } catch (const std::system_error& error) {
+                return error.code() ==
+                       std::make_error_code(std::errc::operation_canceled);
+              }
+              return false;
+            };
+
+            rejected =
+                expect_rejected([&] {
+                  (void)loop.run_at(knet::timer_clock::now(), [] {});
+                }) &&
+                expect_rejected([&] { (void)loop.run_after(0ns, [] {}); }) &&
+                expect_rejected([&] { (void)loop.run_every(1ns, [] {}); });
+          });
+      loop.stop();
+    });
+
+    loop.run();
+    assert(rejected);
+
+    bool recovered = false;
+    loop.run_after(1ms, [&] {
+      recovered = true;
+      loop.stop();
+    });
+    loop.run();
+    assert(recovered);
+  }
+
+  ::close(fds[0]);
+  ::close(fds[1]);
 }
 
 void test_queued_callbacks_are_discarded_on_destruction() {
   bool ran = false;
   {
     knet::eventloop loop;
-    loop.queue_in_loop([&] { ran = true; });
+    loop.post([&] { ran = true; });
     assert(!ran);
   }
   assert(!ran);
@@ -424,7 +639,7 @@ void test_multiple_eventloops_on_distinct_threads() {
     }
 
     bool queued = false;
-    loop.queue_in_loop([&] {
+    loop.post([&] {
       queued = loop.owner_thread_check();
       loop.stop();
     });
@@ -451,14 +666,19 @@ int main() {
   test_duplicate_run_is_rejected();
   test_stop_before_run_consumes_stop_request();
   test_running_and_stop_requested_queries();
-  test_stop_from_other_thread_wakes_loop();
-  test_queue_in_loop_preserves_fifo_order();
-  test_queue_in_loop_from_callback_requeues();
-  test_queue_in_loop_from_other_thread_wakes_loop();
-  test_run_in_loop_dispatches_to_owner_thread();
+  test_stop_from_other_thread();
+  test_post_preserves_fifo_order();
+  test_post_from_callback_requeues();
+  test_post_from_other_thread();
+  test_dispatch_to_owner_thread();
   test_pending_callback_exception_propagates_and_recovers();
-  test_attach_invokes_completion_callbacks();
-  test_cancel_operation_ignores_unknown_id();
+  test_submit_invokes_completion();
+  test_timer_owner_thread_is_enforced();
+  test_timer_validation();
+  test_timer_after_and_at();
+  test_timer_every_and_cancel();
+  test_timer_cleanup_on_stop_and_exception();
+  test_timer_scheduling_rejected_during_cleanup();
   test_queued_callbacks_are_discarded_on_destruction();
   test_multiple_eventloops_on_distinct_threads();
   return 0;

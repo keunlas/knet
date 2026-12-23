@@ -18,6 +18,7 @@ pkg_check_modules(liburing REQUIRED IMPORTED_TARGET liburing)
 
 # Project Target
 add_library(knet
+  src/knet/channel.cpp
   src/knet/endpoint.cpp
   src/knet/eventloop.cpp
   src/knet/resolver.cpp
@@ -37,6 +38,7 @@ target_compile_options(knet PRIVATE
 target_link_libraries(knet PUBLIC PkgConfig::liburing)
 target_sources(knet PUBLIC
   FILE_SET HEADERS BASE_DIRS include FILES
+  include/knet/channel.h
   include/knet/details/gai_error.h
   include/knet/endpoint.h
   include/knet/eventloop.h
