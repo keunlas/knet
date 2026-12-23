@@ -5,6 +5,7 @@
 /out/
 /bin/
 /lib/
+/tmp/
 
 !.gitignore
 !.gitkeep
