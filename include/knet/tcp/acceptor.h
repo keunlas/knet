@@ -12,7 +12,7 @@
 #include "knet/eventloop.h"
 #include "knet/socket.h"
 
-namespace knet::tcp {
+namespace knet {
 
 /**
  * @brief Asynchronous TCP connection acceptor backed by `io_uring`.
@@ -85,6 +85,6 @@ class acceptor : public std::enable_shared_from_this<acceptor> {
   std::function<void(socket&&)> new_connection_;
 };
 
-}  // namespace knet::tcp
+}  // namespace knet
 
 #endif  // !KNET_TCP_ACCEPTOR_H_
