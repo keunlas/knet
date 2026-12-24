@@ -99,7 +99,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  std::error_code bind(const knet::endpoint& endpoint);
+  std::error_code bind(const endpoint& endpoint);
 
   /**
    * @brief Mark the socket as passive and start listening for connections.
@@ -124,8 +124,8 @@ class socket {
    *         current `errno` as a `std::error_code` on failure. The caller
    *         owns the returned descriptor.
    */
-  std::expected<int, std::error_code> accept(
-      int accept_flags = 0, knet::endpoint* peer_endpoint = nullptr);
+  std::expected<int, std::error_code> accept(int accept_flags = 0,
+                                             endpoint* peer_endpoint = nullptr);
 
   /**
    * @brief Initiate a connection to a remote endpoint.
@@ -138,7 +138,7 @@ class socket {
    * @return Empty error code on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  std::error_code connect(const knet::endpoint& endpoint);
+  std::error_code connect(const endpoint& endpoint);
 
   /**
    * @brief Receive data from the socket.
@@ -157,7 +157,7 @@ class socket {
    *         return value is the real datagram length even when it exceeds
    *         `len`.
    */
-  std::expected<ssize_t, std::error_code> recv(void* buf, size_t len,
+  std::expected<ssize_t, std::error_code> recv(void* buf, std::size_t len,
                                                int msg_flags = 0);
 
   /**
@@ -176,7 +176,7 @@ class socket {
    * @return Number of bytes received on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  std::expected<ssize_t, std::error_code> recv_all(void* buf, size_t len,
+  std::expected<ssize_t, std::error_code> recv_all(void* buf, std::size_t len,
                                                    int msg_flags = 0);
 
   /**
@@ -203,7 +203,7 @@ class socket {
    *         socket, this is the real datagram length rather than the number
    *         of bytes copied.
    */
-  std::expected<ssize_t, std::error_code> peek(void* buf, size_t len,
+  std::expected<ssize_t, std::error_code> peek(void* buf, std::size_t len,
                                                int msg_flags = 0);
 
   /**
@@ -221,7 +221,7 @@ class socket {
    *         return value may be fewer than `len`; on datagram sockets (e.g.,
    *         UDP), the send is atomic and the return value is `len`.
    */
-  std::expected<ssize_t, std::error_code> send(const void* buf, size_t len,
+  std::expected<ssize_t, std::error_code> send(const void* buf, std::size_t len,
                                                int msg_flags = 0);
 
   /**
@@ -240,8 +240,8 @@ class socket {
    *         reported by the failed `send()` call.
    */
   std::expected<ssize_t, std::error_code> send_all(
-      const void* buf, size_t len, int msg_flags = 0,
-      size_t* sended_len = nullptr);
+      const void* buf, std::size_t len, int msg_flags = 0,
+      std::size_t* sended_len = nullptr);
 
   /**
    * @brief Receive data and the sender's endpoint.
@@ -260,8 +260,9 @@ class socket {
    *         socket, the return value is the real datagram length even when it
    *         exceeds `len`.
    */
-  std::expected<ssize_t, std::error_code> recvfrom(
-      void* buf, size_t len, knet::endpoint* peer_endpoint, int msg_flags = 0);
+  std::expected<ssize_t, std::error_code> recvfrom(void* buf, std::size_t len,
+                                                   endpoint* peer_endpoint,
+                                                   int msg_flags = 0);
 
   /**
    * @brief Receive data and the sender's endpoint without consuming it.
@@ -283,8 +284,9 @@ class socket {
    *         socket, this is the real datagram length rather than the number
    *         of bytes copied.
    */
-  std::expected<ssize_t, std::error_code> peekfrom(
-      void* buf, size_t len, knet::endpoint* peer_endpoint, int msg_flags = 0);
+  std::expected<ssize_t, std::error_code> peekfrom(void* buf, std::size_t len,
+                                                   endpoint* peer_endpoint,
+                                                   int msg_flags = 0);
 
   /**
    * @brief Send data to a specific endpoint.
@@ -305,15 +307,16 @@ class socket {
    *         (e.g., TCP), `endpoint` is ignored and fewer than `len` bytes may
    *         be sent, as with `send()`.
    */
-  std::expected<ssize_t, std::error_code> sendto(const void* buf, size_t len,
-                                                 const knet::endpoint& endpoint,
+  std::expected<ssize_t, std::error_code> sendto(const void* buf,
+                                                 std::size_t len,
+                                                 const endpoint& endpoint,
                                                  int msg_flags = 0);
 
   /**
    * @brief Receive a message with an optional peer address and control data.
    *
    * Wraps `::recvmsg()`. Payload data is written into the
-   * `knet::sockmsg_iobuf` referenced by `header`, the sender address is written
+   * `sockmsg_iobuf` referenced by `header`, the sender address is written
    * into the endpoint referenced by `header` when present, and received
    * ancillary data is written into the header's owned control-message storage.
    * The kernel updates the header's `msg_namelen`, `msg_controllen`, and
@@ -321,7 +324,7 @@ class socket {
    * the actual address length, control-data length, and received message
    * flags.
    *
-   * The `knet::sockmsg_iobuf` objects and `endpoint` object referenced by
+   * The `sockmsg_iobuf` objects and `endpoint` object referenced by
    * `header`, along with their underlying storage, must remain alive and
    * unmoved during the call.
    *
@@ -338,7 +341,7 @@ class socket {
    *         truncated, the call succeeds and sets `MSG_CTRUNC` in the header's
    *         `msg_flags`.
    */
-  std::expected<ssize_t, std::error_code> recvmsg(knet::sockmsg_header& header,
+  std::expected<ssize_t, std::error_code> recvmsg(sockmsg_header& header,
                                                   int msg_flags = 0);
 
   /**
@@ -347,11 +350,11 @@ class socket {
    *
    * Wraps `::sendmsg()` with `MSG_NOSIGNAL` always set, so writing to a closed
    * peer does not raise `SIGPIPE`. Payload data is sent from the
-   * `knet::sockmsg_iobuf` referenced by `header`; for unconnected sockets, the
+   * `sockmsg_iobuf` referenced by `header`; for unconnected sockets, the
    * destination address is taken from the endpoint referenced by `header`. Any
    * control messages are sent from the header's owned control-message storage.
    *
-   * The `knet::sockmsg_iobuf` objects and `endpoint` object referenced by
+   * The `sockmsg_iobuf` objects and `endpoint` object referenced by
    * `header`, along with their underlying storage, must remain alive and
    * unmoved during the call. For an unconnected datagram socket, `header` must
    * contain a destination endpoint; otherwise the call fails with
@@ -368,8 +371,8 @@ class socket {
    *         of a stream connection has closed, `EPIPE` is returned without
    *         raising `SIGPIPE`.
    */
-  std::expected<ssize_t, std::error_code> sendmsg(
-      const knet::sockmsg_header& header, int msg_flags = 0);
+  std::expected<ssize_t, std::error_code> sendmsg(const sockmsg_header& header,
+                                                  int msg_flags = 0);
 
   /**
    * @brief Shut down part or all of a full-duplex connection.
@@ -434,7 +437,7 @@ class socket {
    * @return The local endpoint on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  std::expected<knet::endpoint, std::error_code> local_endpoint() const;
+  std::expected<endpoint, std::error_code> local_endpoint() const;
 
   /**
    * @brief Get the address of the peer connected to the socket.
@@ -444,7 +447,7 @@ class socket {
    * @return The peer endpoint on success, or the current `errno` as a
    *         `std::error_code` on failure.
    */
-  std::expected<knet::endpoint, std::error_code> peer_endpoint() const;
+  std::expected<endpoint, std::error_code> peer_endpoint() const;
 
   /**
    * @brief Retrieve and clear the pending socket error status.

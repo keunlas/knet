@@ -332,7 +332,7 @@ void test_submit_invokes_completion() {
   knet::request_id id = 0;
 
   loop.post([&] {
-    id = loop.submit([](struct io_uring_sqe* sqe) { io_uring_prep_nop(sqe); },
+    id = loop.submit([](io_uring_sqe* sqe) { ::io_uring_prep_nop(sqe); },
                      [&](int res, unsigned flags) {
                        assert(loop.owner_thread_check());
                        assert(res == 0);
@@ -573,8 +573,8 @@ void test_timer_scheduling_rejected_during_cleanup() {
 
     loop.post([&] {
       loop.submit(
-          [&](struct io_uring_sqe* sqe) {
-            io_uring_prep_read(sqe, fds[0], &byte, sizeof(byte), 0);
+          [&](io_uring_sqe* sqe) {
+            ::io_uring_prep_read(sqe, fds[0], &byte, sizeof(byte), 0);
           },
           [&](int res, unsigned /*flags*/) {
             assert(res == -ECANCELED);

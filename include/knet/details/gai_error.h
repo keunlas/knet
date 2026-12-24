@@ -11,7 +11,7 @@
 namespace knet::gai {
 
 /**
- * @brief Custom `knet::gai::errc` for netdb's getaddrinfo
+ * @brief Custom `errc` for netdb's getaddrinfo
  *
  */
 enum class errc {
@@ -56,7 +56,7 @@ enum class errc {
 };
 
 /**
- * @brief Custom `knet::gai::error_category_t` for netdb's getaddrinfo
+ * @brief Custom `error_category_t` for netdb's getaddrinfo
  *
  */
 class error_category_t : public std::error_category {
@@ -70,20 +70,20 @@ class error_category_t : public std::error_category {
 
 /**
  * @brief Ensure that the underlying addresses of
- * the `knet::gai::error_category_t` objects are identical.
+ * the `error_category_t` objects are identical.
  *
  */
 inline const std::error_category& error_category() noexcept {
-  static const knet::gai::error_category_t instance;
+  static const error_category_t instance;
   return instance;
 }
 
 /**
- * @brief For `ec == knet::gai::errc::again` syntactic sugar
+ * @brief For `ec == errc::again` syntactic sugar
  *
  */
-inline std::error_code make_error_code(knet::gai::errc e) noexcept {
-  return {static_cast<int>(e), knet::gai::error_category()};
+inline std::error_code make_error_code(errc e) noexcept {
+  return {static_cast<int>(e), error_category()};
 }
 
 /**
@@ -95,7 +95,7 @@ inline std::error_code make_error_code(knet::gai::errc e) noexcept {
 inline std::error_code error_code(int rc) noexcept {
   if (rc == 0) return {};
   if (rc == EAI_SYSTEM) return {errno, std::generic_category()};
-  return make_error_code(static_cast<knet::gai::errc>(rc));
+  return make_error_code(static_cast<errc>(rc));
 }
 
 }  // namespace knet::gai

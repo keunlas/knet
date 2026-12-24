@@ -97,7 +97,7 @@ eventloop::eventloop(unsigned int uring_qd, unsigned int flags)
   }
 
   int default_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
-  int ret = io_uring_queue_init(qd_, &ring_, default_flags | flags_);
+  int ret = ::io_uring_queue_init(qd_, &ring_, default_flags | flags_);
   if (ret < 0) {
     ::close(wake_fd_);
     ::close(timer_fd_);
@@ -114,7 +114,7 @@ eventloop::~eventloop() {
   assert(owner_thread_check());
   if (!owner_thread_check()) std::terminate();
 
-  io_uring_queue_exit(&ring_);
+  ::io_uring_queue_exit(&ring_);
   ::close(wake_fd_);
   ::close(timer_fd_);
   this_thread_loop() = nullptr;
@@ -144,7 +144,7 @@ void eventloop::run() {
     while (!stop_requested_.exchange(false, std::memory_order_acq_rel)) {
       // io uring submit and wait
       if (has_uring_pending_io()) {
-        int ret = io_uring_submit_and_wait(&ring_, 1);
+        int ret = ::io_uring_submit_and_wait(&ring_, 1);
         if (ret < 0) {
           if (ret != -EINTR && ret != -EAGAIN) {
             throw std::system_error(-ret, std::generic_category());
@@ -213,9 +213,9 @@ request_id eventloop::submit(prepare_fn prep, complete_fn complete) {
     throw std::runtime_error("eventloop request id exhausted");
   }
 
-  struct io_uring_sqe* sqe = get_uring_sqe();
+  io_uring_sqe* sqe = get_uring_sqe();
   prep(sqe);
-  io_uring_sqe_set_data64(sqe, id);
+  ::io_uring_sqe_set_data64(sqe, id);
   completions_.emplace(id, std::move(complete));
   return id;
 }
@@ -224,9 +224,9 @@ void eventloop::cancel(request_id id) {
   owner_thread_require("eventloop::cancel called from non-owner thread");
   if (id < 1000 || cleaning_up_) return;
 
-  struct io_uring_sqe* sqe = get_uring_sqe();
-  io_uring_prep_cancel64(sqe, id, IORING_ASYNC_CANCEL_USERDATA);
-  io_uring_sqe_set_data64(sqe, kCancelRequestId);
+  io_uring_sqe* sqe = get_uring_sqe();
+  ::io_uring_prep_cancel64(sqe, id, IORING_ASYNC_CANCEL_USERDATA);
+  ::io_uring_sqe_set_data64(sqe, kCancelRequestId);
   ++pending_internal_cancels_;
 }
 
@@ -345,7 +345,7 @@ void eventloop::call_pendings() {
 }
 
 void eventloop::wakeup() {
-  const uint64_t one = 1;
+  const std::uint64_t one = 1;
   int ret;
   do {
     ret = ::eventfd_write(wake_fd_, one);
@@ -361,9 +361,9 @@ void eventloop::arm_wakeup() {
       completions_.contains(kWakeupRequestId)) {
     return;
   }
-  struct io_uring_sqe* sqe = get_uring_sqe();
-  io_uring_prep_read(sqe, wake_fd_, &wakefd_value_, sizeof(uint64_t), 0);
-  io_uring_sqe_set_data64(sqe, kWakeupRequestId);
+  io_uring_sqe* sqe = get_uring_sqe();
+  ::io_uring_prep_read(sqe, wake_fd_, &wakefd_value_, sizeof(std::uint64_t), 0);
+  ::io_uring_sqe_set_data64(sqe, kWakeupRequestId);
   completions_.emplace(kWakeupRequestId, [this](int res, unsigned /*flags*/) {
     if (res < 0 && res != -ECANCELED && res != -EINTR && res != -EAGAIN) {
       throw std::system_error(-res, std::generic_category(),
@@ -407,9 +407,10 @@ void eventloop::arm_timer() {
       completions_.contains(kTimerRequestId)) {
     return;
   }
-  struct io_uring_sqe* sqe = get_uring_sqe();
-  io_uring_prep_read(sqe, timer_fd_, &timerfd_value_, sizeof(uint64_t), 0);
-  io_uring_sqe_set_data64(sqe, kTimerRequestId);
+  io_uring_sqe* sqe = get_uring_sqe();
+  ::io_uring_prep_read(sqe, timer_fd_, &timerfd_value_, sizeof(std::uint64_t),
+                       0);
+  ::io_uring_sqe_set_data64(sqe, kTimerRequestId);
   completions_.emplace(kTimerRequestId, [this](int res, unsigned /*flags*/) {
     if (res < 0 && res != -ECANCELED && res != -EINTR && res != -EAGAIN) {
       throw std::system_error(-res, std::generic_category(),
@@ -474,7 +475,7 @@ void eventloop::process_expired_timer(timer_clock::time_point now) {
 
 void eventloop::sync_timerfd() {
   owner_thread_assert();
-  struct itimerspec spec{};
+  itimerspec spec{};
   if (!timers_.empty()) {
     const auto earliest = timers_.begin()->first.first;
     const auto dura = earliest.time_since_epoch();
@@ -493,30 +494,30 @@ void eventloop::sync_timerfd() {
   }
 }
 
-struct io_uring_sqe* eventloop::get_uring_sqe() {
+io_uring_sqe* eventloop::get_uring_sqe() {
   owner_thread_require("eventloop::get_uring_sqe called from non-owner thread");
 
-  struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
+  io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
   if (sqe) return sqe;
 
-  int ret = io_uring_submit(&ring_);
+  int ret = ::io_uring_submit(&ring_);
   if (ret < 0) {
     throw std::system_error(-ret, std::generic_category(), "io_uring_submit");
   }
 
-  sqe = io_uring_get_sqe(&ring_);
+  sqe = ::io_uring_get_sqe(&ring_);
   if (!sqe) throw std::runtime_error("io_uring SQ is full");
   return sqe;
 }
 
 std::exception_ptr eventloop::conduct_uring_cqe(std::exception_ptr exception) {
-  struct io_uring_cqe_iter it = io_uring_cqe_iter_init(&ring_);
+  io_uring_cqe_iter it = ::io_uring_cqe_iter_init(&ring_);
   const unsigned int start_head = it.head;
-  struct io_uring_cqe* cqe;
-  while (io_uring_cqe_iter_next(&it, &cqe)) {
+  io_uring_cqe* cqe;
+  while (::io_uring_cqe_iter_next(&it, &cqe)) {
     if (cqe->flags & IORING_CQE_F_SKIP) continue;
 
-    const request_id id = io_uring_cqe_get_data64(cqe);
+    const request_id id = ::io_uring_cqe_get_data64(cqe);
     if (id == kCancelRequestId) {
       if (pending_internal_cancels_ > 0) --pending_internal_cancels_;
       continue;
@@ -543,7 +544,7 @@ std::exception_ptr eventloop::conduct_uring_cqe(std::exception_ptr exception) {
 
   // Big CQEs (IORING_CQE_F_32) occupy two physical CQ slots.
   const unsigned int slots = it.head - start_head;
-  if (slots > 0) io_uring_cq_advance(&ring_, slots);
+  if (slots > 0) ::io_uring_cq_advance(&ring_, slots);
   return exception;
 }
 
@@ -569,7 +570,7 @@ std::exception_ptr eventloop::clean_uring_pending_io(
   auto submit_sqes = [this]() {
     int ret;
     do {
-      ret = io_uring_submit(&ring_);
+      ret = ::io_uring_submit(&ring_);
     } while (ret == -EINTR);
     return ret;
   };
@@ -583,10 +584,10 @@ std::exception_ptr eventloop::clean_uring_pending_io(
     }
 
     if (!completions_.empty()) {
-      struct io_uring_sqe* sqe = get_uring_sqe();
-      io_uring_prep_cancel64(sqe, 0,
-                             IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL);
-      io_uring_sqe_set_data64(sqe, kCancelRequestId);
+      io_uring_sqe* sqe = get_uring_sqe();
+      ::io_uring_prep_cancel64(
+          sqe, 0, IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL);
+      ::io_uring_sqe_set_data64(sqe, kCancelRequestId);
       ++pending_internal_cancels_;
 
       ret = submit_sqes();
@@ -599,8 +600,8 @@ std::exception_ptr eventloop::clean_uring_pending_io(
     }
 
     while (!completions_.empty() || pending_internal_cancels_ > 0) {
-      struct io_uring_cqe* cqe{nullptr};
-      ret = io_uring_wait_cqe(&ring_, &cqe);
+      io_uring_cqe* cqe{nullptr};
+      ret = ::io_uring_wait_cqe(&ring_, &cqe);
       if (ret < 0) {
         if (ret == -EINTR) continue;
         capture_error(-ret, "io_uring_wait_cqe");
@@ -618,7 +619,7 @@ std::exception_ptr eventloop::clean_uring_pending_io(
 
 bool eventloop::has_uring_pending_io() const {
   return !completions_.empty() || pending_internal_cancels_ > 0 ||
-         io_uring_sq_ready(&ring_) > 0;
+         ::io_uring_sq_ready(&ring_) > 0;
 }
 
 request_id eventloop::next_request_id() {

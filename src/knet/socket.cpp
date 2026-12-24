@@ -16,6 +16,8 @@
 
 namespace knet {
 
+using stat_type = struct stat;
+
 socket::socket(sa_family_t family, int socktype, int protocol)
     : sock_fd_(::socket(family, socktype, protocol)) {
   if (sock_fd_ < 0) {
@@ -24,7 +26,7 @@ socket::socket(sa_family_t family, int socktype, int protocol)
 }
 
 socket::socket(int sockfd) {
-  struct stat st;
+  stat_type st;
   if (::fstat(sockfd, &st) < 0) {
     throw std::system_error({errno, std::generic_category()}, "fstat");
   }
@@ -46,7 +48,7 @@ socket& socket::operator=(socket&& other) noexcept {
   return *this;
 }
 
-std::error_code socket::bind(const knet::endpoint& endpoint) {
+std::error_code socket::bind(const endpoint& endpoint) {
   int rc = ::bind(sock_fd_, endpoint.addr(), endpoint.socklen());
   if (rc < 0) {
     return std::make_error_code(static_cast<std::errc>(errno));
@@ -62,24 +64,24 @@ std::error_code socket::listen() {
   return {};
 }
 
-std::expected<int, std::error_code> socket::accept(
-    int accept_flags, knet::endpoint* peer_endpoint) {
-  struct sockaddr_storage ss{};
+std::expected<int, std::error_code> socket::accept(int accept_flags,
+                                                   endpoint* peer_endpoint) {
+  sockaddr_storage ss{};
   socklen_t ss_len{sizeof(sockaddr_storage)};
 
-  int connfd = ::accept4(sock_fd_, reinterpret_cast<struct sockaddr*>(&ss),
-                         &ss_len, accept_flags);
+  int connfd = ::accept4(sock_fd_, reinterpret_cast<sockaddr*>(&ss), &ss_len,
+                         accept_flags);
   if (connfd < 0) {
     return std::unexpected(std::make_error_code(static_cast<std::errc>(errno)));
   }
 
   if (peer_endpoint) {
-    *peer_endpoint = knet::endpoint(&ss, ss_len);
+    *peer_endpoint = endpoint(&ss, ss_len);
   }
   return connfd;
 }
 
-std::error_code socket::connect(const knet::endpoint& endpoint) {
+std::error_code socket::connect(const endpoint& endpoint) {
   int rc = ::connect(sock_fd_, endpoint.addr(), endpoint.socklen());
   if (rc < 0) {
     return std::make_error_code(static_cast<std::errc>(errno));
@@ -87,7 +89,7 @@ std::error_code socket::connect(const knet::endpoint& endpoint) {
   return {};
 }
 
-std::expected<ssize_t, std::error_code> socket::recv(void* buf, size_t len,
+std::expected<ssize_t, std::error_code> socket::recv(void* buf, std::size_t len,
                                                      int msg_flags) {
   ssize_t ret = ::recv(sock_fd_, buf, len, msg_flags);
   if (ret < 0) {
@@ -96,18 +98,19 @@ std::expected<ssize_t, std::error_code> socket::recv(void* buf, size_t len,
   return ret;
 }
 
-std::expected<ssize_t, std::error_code> socket::recv_all(void* buf, size_t len,
+std::expected<ssize_t, std::error_code> socket::recv_all(void* buf,
+                                                         std::size_t len,
                                                          int msg_flags) {
   return this->recv(buf, len, MSG_WAITALL | msg_flags);
 }
 
-std::expected<ssize_t, std::error_code> socket::peek(void* buf, size_t len,
+std::expected<ssize_t, std::error_code> socket::peek(void* buf, std::size_t len,
                                                      int msg_flags) {
   return this->recv(buf, len, MSG_PEEK | msg_flags);
 }
 
 std::expected<ssize_t, std::error_code> socket::send(const void* buf,
-                                                     size_t len,
+                                                     std::size_t len,
                                                      int msg_flags) {
   ssize_t ret = ::send(sock_fd_, buf, len, MSG_NOSIGNAL | msg_flags);
   if (ret < 0) {
@@ -116,13 +119,11 @@ std::expected<ssize_t, std::error_code> socket::send(const void* buf,
   return ret;
 }
 
-std::expected<ssize_t, std::error_code> socket::send_all(const void* buf,
-                                                         size_t len,
-                                                         int msg_flags,
-                                                         size_t* sended_len) {
+std::expected<ssize_t, std::error_code> socket::send_all(
+    const void* buf, std::size_t len, int msg_flags, std::size_t* sended_len) {
   (void)msg_flags;
   const auto* data = static_cast<const char*>(buf);
-  size_t sended_size = 0;
+  std::size_t sended_size = 0;
   while (sended_size < len) {
     auto res = this->send(data + sended_size, len - sended_size, 0);
     if (res.has_value()) {
@@ -137,28 +138,29 @@ std::expected<ssize_t, std::error_code> socket::send_all(const void* buf,
 }
 
 std::expected<ssize_t, std::error_code> socket::recvfrom(
-    void* buf, size_t len, knet::endpoint* peer_endpoint, int msg_flags) {
-  struct sockaddr_storage ss{};
+    void* buf, std::size_t len, endpoint* peer_endpoint, int msg_flags) {
+  sockaddr_storage ss{};
   socklen_t ss_len{sizeof(sockaddr_storage)};
   ssize_t ret = ::recvfrom(sock_fd_, buf, len, msg_flags,
-                           reinterpret_cast<struct sockaddr*>(&ss), &ss_len);
+                           reinterpret_cast<sockaddr*>(&ss), &ss_len);
   if (ret < 0) {
     return std::unexpected(std::make_error_code(static_cast<std::errc>(errno)));
   }
   if (peer_endpoint) {
-    *peer_endpoint = knet::endpoint(&ss, ss_len);
+    *peer_endpoint = endpoint(&ss, ss_len);
   }
   return ret;
 }
 
 std::expected<ssize_t, std::error_code> socket::peekfrom(
-    void* buf, size_t len, knet::endpoint* peer_endpoint, int msg_flags) {
+    void* buf, std::size_t len, endpoint* peer_endpoint, int msg_flags) {
   return this->recvfrom(buf, len, peer_endpoint, MSG_PEEK | msg_flags);
 }
 
-std::expected<ssize_t, std::error_code> socket::sendto(
-    const void* buf, size_t len, const knet::endpoint& endpoint,
-    int msg_flags) {
+std::expected<ssize_t, std::error_code> socket::sendto(const void* buf,
+                                                       std::size_t len,
+                                                       const endpoint& endpoint,
+                                                       int msg_flags) {
   ssize_t ret = ::sendto(sock_fd_, buf, len, MSG_NOSIGNAL | msg_flags,
                          endpoint.addr(), endpoint.socklen());
   if (ret < 0) {
@@ -167,8 +169,8 @@ std::expected<ssize_t, std::error_code> socket::sendto(
   return ret;
 }
 
-std::expected<ssize_t, std::error_code> socket::recvmsg(
-    knet::sockmsg_header& header, int msg_flags) {
+std::expected<ssize_t, std::error_code> socket::recvmsg(sockmsg_header& header,
+                                                        int msg_flags) {
   ssize_t ret = ::recvmsg(sock_fd_, header.msghdr(), msg_flags);
   if (ret < 0) {
     return std::unexpected(std::make_error_code(static_cast<std::errc>(errno)));
@@ -177,7 +179,7 @@ std::expected<ssize_t, std::error_code> socket::recvmsg(
 }
 
 std::expected<ssize_t, std::error_code> socket::sendmsg(
-    const knet::sockmsg_header& header, int msg_flags) {
+    const sockmsg_header& header, int msg_flags) {
   ssize_t ret = ::sendmsg(sock_fd_, header.msghdr(), MSG_NOSIGNAL | msg_flags);
   if (ret < 0) {
     return std::unexpected(std::make_error_code(static_cast<std::errc>(errno)));
@@ -199,22 +201,22 @@ std::error_code socket::shutdown_write() { return this->shutdown(SHUT_WR); }
 
 std::error_code socket::shutdown_both() { return this->shutdown(SHUT_RDWR); }
 
-std::expected<knet::endpoint, std::error_code> socket::local_endpoint() const {
-  struct sockaddr_storage ss{};
+std::expected<endpoint, std::error_code> socket::local_endpoint() const {
+  sockaddr_storage ss{};
   socklen_t len = sizeof(ss);
-  if (::getsockname(sock_fd_, (struct sockaddr*)&ss, &len) < 0) {
+  if (::getsockname(sock_fd_, (sockaddr*)&ss, &len) < 0) {
     return std::unexpected(std::error_code(errno, std::generic_category()));
   }
-  return knet::endpoint(&ss, len);
+  return endpoint(&ss, len);
 }
 
-std::expected<knet::endpoint, std::error_code> socket::peer_endpoint() const {
-  struct sockaddr_storage ss{};
+std::expected<endpoint, std::error_code> socket::peer_endpoint() const {
+  sockaddr_storage ss{};
   socklen_t len = sizeof(ss);
-  if (::getpeername(sock_fd_, (struct sockaddr*)&ss, &len) < 0) {
+  if (::getpeername(sock_fd_, (sockaddr*)&ss, &len) < 0) {
     return std::unexpected(std::error_code(errno, std::generic_category()));
   }
-  return knet::endpoint(&ss, len);
+  return endpoint(&ss, len);
 }
 
 std::error_code socket::error() {
@@ -309,7 +311,7 @@ std::error_code socket::set_bool_option(int level, int option, bool enable) {
 
 std::error_code socket::set_timeval_option(int level, int option, long tv_sec,
                                            long tv_usec) {
-  struct timeval tv = {.tv_sec = tv_sec, .tv_usec = tv_usec};
+  timeval tv = {.tv_sec = tv_sec, .tv_usec = tv_usec};
   if (::setsockopt(sock_fd_, level, option, &tv, sizeof(tv)) < 0) {
     return std::error_code(errno, std::generic_category());
   }

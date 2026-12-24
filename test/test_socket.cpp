@@ -45,9 +45,9 @@ static_assert(
 sockaddr_in make_ipv4(std::string_view address, std::uint16_t port) {
   sockaddr_in sa{};
   sa.sin_family = AF_INET;
-  sa.sin_port = htons(port);
+  sa.sin_port = ::htons(port);
   const std::string text(address);
-  const int rc = inet_pton(AF_INET, text.c_str(), &sa.sin_addr);
+  const int rc = ::inet_pton(AF_INET, text.c_str(), &sa.sin_addr);
   assert(rc == 1);
   (void)rc;
   return sa;
@@ -93,7 +93,7 @@ std::uint16_t reserve_unused_tcp_port() {
   const auto local = expect_value(probe.local_endpoint());
   const auto* address = reinterpret_cast<const sockaddr_in*>(local.addr());
   assert(address != nullptr);
-  const auto port = ntohs(address->sin_port);
+  const auto port = ::ntohs(address->sin_port);
   assert(port != 0);
   return port;
 }
@@ -268,7 +268,7 @@ void test_initial_state_queries() {
   assert(local.to_string() == "0.0.0.0:0");
   const auto* address = reinterpret_cast<const sockaddr_in*>(local.addr());
   assert(address != nullptr);
-  assert(address->sin_addr.s_addr == htonl(INADDR_ANY));
+  assert(address->sin_addr.s_addr == ::htonl(INADDR_ANY));
   assert(address->sin_port == 0);
 
   const auto peer = stream.peer_endpoint();
@@ -296,8 +296,8 @@ void test_listener_and_connection_endpoints() {
   const auto* bound_address =
       reinterpret_cast<const sockaddr_in*>(bound.addr());
   assert(bound_address != nullptr);
-  assert(bound_address->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
-  const auto port = ntohs(bound_address->sin_port);
+  assert(bound_address->sin_addr.s_addr == ::htonl(INADDR_LOOPBACK));
+  const auto port = ::ntohs(bound_address->sin_port);
   assert(port != 0);
 
   const auto accepting_before_listen = expect_value(listener.acceptconn());
@@ -329,8 +329,8 @@ void test_listener_and_connection_endpoints() {
   const auto* client_peer_address =
       reinterpret_cast<const sockaddr_in*>(client_peer.addr());
   assert(client_peer_address != nullptr);
-  assert(client_peer_address->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
-  assert(ntohs(client_peer_address->sin_port) == port);
+  assert(client_peer_address->sin_addr.s_addr == ::htonl(INADDR_LOOPBACK));
+  assert(::ntohs(client_peer_address->sin_port) == port);
   assert(client_peer.to_string() == bound.to_string());
 
   const auto server_peer = expect_value(server.peer_endpoint());
@@ -437,7 +437,7 @@ void test_stream_send_recv_peek_and_eof() {
 void test_send_all() {
   auto [client, server] = make_connected_tcp_pair();
   const std::string payload(8192, 'x');
-  size_t sent_before_failure = 123;
+  std::size_t sent_before_failure = 123;
 
   const auto empty_send =
       client.send_all(payload.data(), 0, 0, &sent_before_failure);
@@ -486,7 +486,7 @@ void test_send_all_retries_transient_errors() {
   }
 
   char fill_buffer[4096]{};
-  size_t filled = 0;
+  std::size_t filled = 0;
   while (true) {
     const auto sent =
         sender.send(fill_buffer, sizeof(fill_buffer), MSG_DONTWAIT);
@@ -496,17 +496,17 @@ void test_send_all_retries_transient_errors() {
       break;
     }
     assert(*sent > 0);
-    filled += static_cast<size_t>(*sent);
+    filled += static_cast<std::size_t>(*sent);
     assert(filled < 16U * 1024U * 1024U);
   }
   assert(filled > 0);
 
   const std::string payload(4096, 'p');
-  const size_t expected_total = filled + payload.size();
+  const std::size_t expected_total = filled + payload.size();
 
   std::atomic<bool> ready{false};
   std::atomic<bool> stop{false};
-  std::atomic<size_t> received{0};
+  std::atomic<std::size_t> received{0};
 
   std::thread reader([&] {
     while (!ready.load(std::memory_order_acquire)) {
@@ -519,7 +519,7 @@ void test_send_all_retries_transient_errors() {
       const auto got = receiver.recv(buffer, sizeof(buffer), MSG_DONTWAIT);
       if (got.has_value()) {
         assert(*got > 0);
-        received.fetch_add(static_cast<size_t>(*got),
+        received.fetch_add(static_cast<std::size_t>(*got),
                            std::memory_order_relaxed);
       } else {
         assert(got.error() ==
@@ -664,7 +664,7 @@ void test_stream_sendmsg_and_recvmsg_with_multiple_iovs() {
   knet::sockmsg_header send_header(send_iovs);
   assert(send_header.msghdr()->msg_iovlen == send_iovs.size());
   assert(send_header.msghdr()->msg_iov ==
-         static_cast<::iovec*>(send_iovs.data()));
+         static_cast<iovec*>(send_iovs.data()));
 
   const auto sent = client.sendmsg(send_header);
   assert(sent.has_value());
@@ -792,14 +792,14 @@ void test_sendmsg_suppresses_sigpipe() {
   // Block SIGPIPE so a regression is reported via sigpending() instead of
   // terminating the test process.
   sigset_t sigpipe_set{};
-  sigemptyset(&sigpipe_set);
-  sigaddset(&sigpipe_set, SIGPIPE);
+  ::sigemptyset(&sigpipe_set);
+  ::sigaddset(&sigpipe_set, SIGPIPE);
   sigset_t previous_mask{};
   assert(::pthread_sigmask(SIG_BLOCK, &sigpipe_set, &previous_mask) == 0);
 
   sigset_t pending{};
   assert(::sigpending(&pending) == 0);
-  assert(!sigismember(&pending, SIGPIPE));
+  assert(!::sigismember(&pending, SIGPIPE));
 
   char payload = 'x';
   knet::sockmsg_iobuf send_buffer(&payload, sizeof(payload));
@@ -810,7 +810,7 @@ void test_sendmsg_suppresses_sigpipe() {
   assert(sent.error() == std::make_error_code(std::errc::broken_pipe));
 
   assert(::sigpending(&pending) == 0);
-  assert(!sigismember(&pending, SIGPIPE));
+  assert(!::sigismember(&pending, SIGPIPE));
   assert(::pthread_sigmask(SIG_SETMASK, &previous_mask, nullptr) == 0);
 }
 
@@ -954,10 +954,10 @@ void test_sendmsg_recvmsg_with_control_message() {
   assert(*received == static_cast<ssize_t>(payload.size()));
   assert(std::string_view(recv_storage, payload.size()) == payload);
 
-  const struct msghdr* raw_header = recv_header.msghdr();
+  const msghdr* raw_header = recv_header.msghdr();
   assert(raw_header->msg_control != nullptr);
   assert(raw_header->msg_controllen >= CMSG_LEN(sizeof(int)));
-  const struct cmsghdr* cmsg = CMSG_FIRSTHDR(raw_header);
+  const cmsghdr* cmsg = CMSG_FIRSTHDR(raw_header);
   assert(cmsg != nullptr);
   assert(cmsg->cmsg_level == SOL_SOCKET);
   assert(cmsg->cmsg_type == SCM_RIGHTS);
@@ -1164,7 +1164,7 @@ void test_moved_from_socket_reports_errors() {
   assert(!sent.has_value());
   assert(sent.error() == expected);
 
-  size_t failed_sent = 42;
+  std::size_t failed_sent = 42;
   const auto sent_all = source.send_all(&byte, sizeof(byte), 0, &failed_sent);
   assert(!sent_all.has_value());
   assert(sent_all.error() == expected);

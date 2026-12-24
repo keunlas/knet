@@ -20,7 +20,7 @@
 
 namespace knet {
 
-endpoint::endpoint(const struct sockaddr_storage& ss, const socklen_t ss_len)
+endpoint::endpoint(const sockaddr_storage& ss, const socklen_t ss_len)
     : ss_(ss), ss_len_(ss_len) {
   if (ss_len_ > sizeof(ss_)) {
     auto ec = std::make_error_code(std::errc::invalid_argument);
@@ -33,10 +33,10 @@ std::string endpoint::to_string() const {
   if (family() == AF_INET || family() == AF_INET6) {
     char host[NI_MAXHOST]{}, service[NI_MAXSERV]{};
 
-    int rc = getnameinfo(addr(), socklen(), host, sizeof(host), service,
-                         sizeof(service), NI_NUMERICHOST | NI_NUMERICSERV);
+    int rc = ::getnameinfo(addr(), socklen(), host, sizeof(host), service,
+                           sizeof(service), NI_NUMERICHOST | NI_NUMERICSERV);
     if (rc != 0) {
-      return std::format("<{}>", knet::gai::error_code(rc).message());
+      return std::format("<{}>", gai::error_code(rc).message());
     }
 
     return (family() == AF_INET6) ? std::format("[{}]:{}", host, service)
@@ -45,13 +45,13 @@ std::string endpoint::to_string() const {
 
   // AF_UNIX
   if (family() == AF_UNIX) {
-    if (ss_len_ <= offsetof(struct sockaddr_un, sun_path)) {
+    if (ss_len_ <= offsetof(sockaddr_un, sun_path)) {
       return "<unnamed>";
     }
 
-    auto sun = reinterpret_cast<const struct sockaddr_un*>(&ss_);
+    auto sun = reinterpret_cast<const sockaddr_un*>(&ss_);
     constexpr auto sun_path_size = sizeof(sun->sun_path);
-    constexpr auto sun_path_offset = offsetof(struct sockaddr_un, sun_path);
+    constexpr auto sun_path_offset = offsetof(sockaddr_un, sun_path);
     const auto path_len = std::min(sun_path_size, ss_len_ - sun_path_offset);
     const auto* path_begin = sun->sun_path;
 
@@ -73,7 +73,7 @@ std::string endpoint::to_string() const {
 
 std::expected<endpoint, std::error_code> endpoint::in4(
     const std::string& address, std::uint16_t port) {
-  struct sockaddr_in sin{};
+  sockaddr_in sin{};
   sin.sin_family = AF_INET;
   sin.sin_port = ::htons(port);
   const int rc = ::inet_pton(AF_INET, address.c_str(), &sin.sin_addr);
@@ -87,7 +87,7 @@ std::expected<endpoint, std::error_code> endpoint::in4(
 
 std::expected<endpoint, std::error_code> endpoint::in6(
     const std::string& address, std::uint16_t port) {
-  struct sockaddr_in6 sin6{};
+  sockaddr_in6 sin6{};
   sin6.sin6_family = AF_INET6;
   sin6.sin6_port = ::htons(port);
   const int rc = ::inet_pton(AF_INET6, address.c_str(), &sin6.sin6_addr);
@@ -101,10 +101,9 @@ std::expected<endpoint, std::error_code> endpoint::in6(
 
 std::expected<endpoint, std::error_code> endpoint::un(const std::string& path,
                                                       bool is_abstract) {
-  struct sockaddr_un sun{};
+  sockaddr_un sun{};
   sun.sun_family = AF_UNIX;
-  constexpr std::size_t sun_path_offset =
-      offsetof(struct sockaddr_un, sun_path);
+  constexpr std::size_t sun_path_offset = offsetof(sockaddr_un, sun_path);
   if (path.empty()) {
     return endpoint(&sun, sun_path_offset);
   }

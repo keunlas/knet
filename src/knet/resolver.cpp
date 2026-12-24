@@ -16,7 +16,7 @@ namespace knet {
 std::expected<std::vector<endpoint>, std::error_code>
 resolver::resolve_for_connect(std::string_view host, std::string_view port,
                               sa_family_t family, int socktype) {
-  struct addrinfo hints{};
+  addrinfo hints{};
   hints.ai_family = family;  // AF_INET / AF_INET6 / AF_UNSPEC
   hints.ai_socktype = socktype;
   hints.ai_flags = AI_NUMERICSERV;
@@ -26,7 +26,7 @@ resolver::resolve_for_connect(std::string_view host, std::string_view port,
 std::expected<std::vector<endpoint>, std::error_code>
 resolver::resolve_for_bind(std::string_view local_host, std::string_view port,
                            sa_family_t family, int socktype) {
-  struct addrinfo hints{};
+  addrinfo hints{};
   hints.ai_family = family;
   hints.ai_socktype = socktype;
   hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
@@ -36,7 +36,7 @@ resolver::resolve_for_bind(std::string_view local_host, std::string_view port,
 std::expected<std::vector<endpoint>, std::error_code> resolver::resolve(
     std::string_view name, std::string_view service, sa_family_t family,
     int socktype, int flags) {
-  struct addrinfo hints{};
+  addrinfo hints{};
   hints.ai_family = family;
   hints.ai_socktype = socktype;
   hints.ai_flags = flags;
@@ -44,8 +44,7 @@ std::expected<std::vector<endpoint>, std::error_code> resolver::resolve(
 }
 
 std::expected<std::vector<endpoint>, std::error_code> resolver::resolve_base(
-    std::string_view name, std::string_view service,
-    const struct addrinfo& hints) {
+    std::string_view name, std::string_view service, const addrinfo& hints) {
   std::string name_buf;
   const char* name_ptr = nullptr;
   if (name.data() != nullptr) {
@@ -60,17 +59,17 @@ std::expected<std::vector<endpoint>, std::error_code> resolver::resolve_base(
     service_ptr = service_buf.c_str();
   }
 
-  struct addrinfo* result{nullptr};
-  int rc = getaddrinfo(name_ptr, service_ptr, &hints, &result);
+  addrinfo* result{nullptr};
+  int rc = ::getaddrinfo(name_ptr, service_ptr, &hints, &result);
   if (rc != 0) {
-    return std::unexpected(knet::gai::error_code(rc));
+    return std::unexpected(gai::error_code(rc));
   }
   std::vector<endpoint> endpoints;
-  for (struct addrinfo* ai = result; ai; ai = ai->ai_next) {
+  for (addrinfo* ai = result; ai; ai = ai->ai_next) {
     endpoints.emplace_back(ai->ai_addr, ai->ai_addrlen);
   }
   endpoints.shrink_to_fit();
-  freeaddrinfo(result);  // Do not forget!!!
+  ::freeaddrinfo(result);  // Do not forget!!!
   return endpoints;
 }
 

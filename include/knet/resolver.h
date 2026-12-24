@@ -104,8 +104,7 @@ class resolver {
    *         on failure.
    */
   static std::expected<std::vector<endpoint>, std::error_code> resolve_base(
-      std::string_view name, std::string_view service,
-      const struct addrinfo& hints);
+      std::string_view name, std::string_view service, const addrinfo& hints);
 };
 
 }  // namespace knet

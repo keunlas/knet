@@ -41,8 +41,8 @@ class endpoint {
    *        the address occupies only part of the storage (e.g., a shorter
    *        `sockaddr_un`).
    */
-  endpoint(const struct sockaddr_storage& ss,
-           const socklen_t ss_len = sizeof(struct sockaddr_storage));
+  endpoint(const sockaddr_storage& ss,
+           const socklen_t ss_len = sizeof(sockaddr_storage));
 
   /**
    * @brief Construct an endpoint by copying a raw socket address.
@@ -76,8 +76,8 @@ class endpoint {
    *
    * @return Pointer to the stored socket address.
    */
-  const struct sockaddr* addr() const noexcept {
-    return reinterpret_cast<const struct sockaddr*>(&ss_);
+  const sockaddr* addr() const noexcept {
+    return reinterpret_cast<const sockaddr*>(&ss_);
   }
 
   /**
@@ -85,9 +85,7 @@ class endpoint {
    *
    * @return Pointer to the stored socket address.
    */
-  struct sockaddr* addr() noexcept {
-    return reinterpret_cast<struct sockaddr*>(&ss_);
-  }
+  sockaddr* addr() noexcept { return reinterpret_cast<sockaddr*>(&ss_); }
 
   /**
    * @brief Get the address family.
@@ -137,7 +135,7 @@ class endpoint {
    *         IPv4 address; or the current `errno` in the generic category if
    *         `inet_pton()` fails.
    */
-  static std::expected<knet::endpoint, std::error_code> in4(
+  static std::expected<endpoint, std::error_code> in4(
       const std::string& address, std::uint16_t port);
 
   /**
@@ -155,7 +153,7 @@ class endpoint {
    *         IPv6 address; or the current `errno` in the generic category if
    *         `inet_pton()` fails.
    */
-  static std::expected<knet::endpoint, std::error_code> in6(
+  static std::expected<endpoint, std::error_code> in6(
       const std::string& address, std::uint16_t port);
 
   /**
@@ -180,16 +178,16 @@ class endpoint {
    *         `offsetof(sockaddr_un, sun_path) + copied_length`, plus one for
    *         the leading null byte when `is_abstract` is `true`.
    */
-  static std::expected<knet::endpoint, std::error_code> un(
-      const std::string& path, bool is_abstract = false);
+  static std::expected<endpoint, std::error_code> un(const std::string& path,
+                                                     bool is_abstract = false);
 
  private:
   /// Underlying socket address storage.
-  struct sockaddr_storage ss_{};
+  sockaddr_storage ss_{};
 
   /// Length of the socket address stored in `ss_`, in bytes. Defaults to
   /// `sizeof(sockaddr_storage)`.
-  socklen_t ss_len_{sizeof(struct sockaddr_storage)};
+  socklen_t ss_len_{sizeof(sockaddr_storage)};
 };
 
 }  // namespace knet

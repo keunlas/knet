@@ -16,8 +16,8 @@
 
 namespace knet {
 
-using request_id = uint64_t;
-using prepare_fn = std::function<void(struct io_uring_sqe*)>;
+using request_id = std::uint64_t;
+using prepare_fn = std::function<void(io_uring_sqe*)>;
 using complete_fn = std::function<void(int res, unsigned flags)>;
 
 using timer_clock = std::chrono::steady_clock;
@@ -330,7 +330,7 @@ class eventloop {
                           std::chrono::nanoseconds interval,
                           std::function<void()> cb);
 
-  struct io_uring_sqe* get_uring_sqe();
+  io_uring_sqe* get_uring_sqe();
   std::exception_ptr conduct_uring_cqe(std::exception_ptr exception);
   std::exception_ptr clean_uring_pending_io(std::exception_ptr exception);
   bool has_uring_pending_io() const;
@@ -339,7 +339,7 @@ class eventloop {
  private:
   unsigned int qd_;
   unsigned int flags_;
-  struct io_uring ring_{};
+  io_uring ring_{};
 
   std::atomic_bool running_{false};
   std::atomic_bool stop_requested_{false};
@@ -354,18 +354,18 @@ class eventloop {
 
   // cancel and clean
   static constexpr request_id kCancelRequestId{0};
-  uint32_t pending_internal_cancels_{0};
+  std::uint32_t pending_internal_cancels_{0};
   bool cleaning_up_{false};
 
   // wakeup
   static constexpr request_id kWakeupRequestId{1};
   int wake_fd_{-1};
-  uint64_t wakefd_value_{0};
+  std::uint64_t wakefd_value_{0};
 
   // timer
   static constexpr request_id kTimerRequestId{2};
   int timer_fd_{-1};
-  uint64_t timerfd_value_{0};
+  std::uint64_t timerfd_value_{0};
   std::map<timer_key, std::shared_ptr<timer_entry>, timer_key_less> timers_;
 };
 

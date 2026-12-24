@@ -41,8 +41,8 @@ void test_resolve_for_connect_ipv4() {
   const auto* address =
       reinterpret_cast<const sockaddr_in*>(result->front().addr());
   assert(address != nullptr);
-  assert(address->sin_port == htons(8080));
-  assert(address->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+  assert(address->sin_port == ::htons(8080));
+  assert(address->sin_addr.s_addr == ::htonl(INADDR_LOOPBACK));
 }
 
 void test_resolve_for_connect_ipv6() {
@@ -53,7 +53,7 @@ void test_resolve_for_connect_ipv6() {
   const auto* address =
       reinterpret_cast<const sockaddr_in6*>(result->front().addr());
   assert(address != nullptr);
-  assert(address->sin6_port == htons(8443));
+  assert(address->sin6_port == ::htons(8443));
   assert(std::memcmp(&address->sin6_addr, &in6addr_loopback,
                      sizeof(in6_addr)) == 0);
 }
@@ -65,7 +65,7 @@ void test_empty_host_connect_returns_loopback() {
   const auto* ipv4_address =
       reinterpret_cast<const sockaddr_in*>(ipv4->front().addr());
   assert(ipv4_address != nullptr);
-  assert(ipv4_address->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+  assert(ipv4_address->sin_addr.s_addr == ::htonl(INADDR_LOOPBACK));
 
   const auto ipv6 =
       knet::resolver::resolve_for_connect(std::string_view{}, "8080", AF_INET6);
@@ -84,7 +84,7 @@ void test_empty_host_bind_returns_wildcard() {
   const auto* ipv4_address =
       reinterpret_cast<const sockaddr_in*>(ipv4->front().addr());
   assert(ipv4_address != nullptr);
-  assert(ipv4_address->sin_addr.s_addr == htonl(INADDR_ANY));
+  assert(ipv4_address->sin_addr.s_addr == ::htonl(INADDR_ANY));
 
   const auto ipv6 =
       knet::resolver::resolve_for_bind(std::string_view{}, "8080", AF_INET6);

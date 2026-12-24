@@ -37,9 +37,9 @@ static_assert(std::is_copy_assignable_v<knet::endpoint>);
 sockaddr_in make_ipv4(std::string_view address, std::uint16_t port) {
   sockaddr_in sa{};
   sa.sin_family = AF_INET;
-  sa.sin_port = htons(port);
+  sa.sin_port = ::htons(port);
   const std::string text(address);
-  const int rc = inet_pton(AF_INET, text.c_str(), &sa.sin_addr);
+  const int rc = ::inet_pton(AF_INET, text.c_str(), &sa.sin_addr);
   assert(rc == 1);
   (void)rc;
   return sa;
@@ -48,9 +48,9 @@ sockaddr_in make_ipv4(std::string_view address, std::uint16_t port) {
 sockaddr_in6 make_ipv6(std::string_view address, std::uint16_t port) {
   sockaddr_in6 sa{};
   sa.sin6_family = AF_INET6;
-  sa.sin6_port = htons(port);
+  sa.sin6_port = ::htons(port);
   const std::string text(address);
-  const int rc = inet_pton(AF_INET6, text.c_str(), &sa.sin6_addr);
+  const int rc = ::inet_pton(AF_INET6, text.c_str(), &sa.sin6_addr);
   assert(rc == 1);
   (void)rc;
   return sa;
@@ -75,7 +75,7 @@ void test_ipv4_endpoint() {
   assert(ep.socklen() == sizeof(sa));
   assert(ep.to_string() == "127.0.0.1:8080");
 
-  sa.sin_port = htons(9090);
+  sa.sin_port = ::htons(9090);
   assert(ep.to_string() == "127.0.0.1:8080");
 }
 
@@ -100,7 +100,7 @@ void test_in4_factory() {
   const auto* address = reinterpret_cast<const sockaddr_in*>(result->addr());
   assert(address != nullptr);
   assert(address->sin_family == AF_INET);
-  assert(address->sin_port == htons(8080));
+  assert(address->sin_port == ::htons(8080));
   assert(address->sin_addr.s_addr == expected.sin_addr.s_addr);
 }
 
@@ -139,7 +139,7 @@ void test_in6_factory() {
   const auto* address = reinterpret_cast<const sockaddr_in6*>(result->addr());
   assert(address != nullptr);
   assert(address->sin6_family == AF_INET6);
-  assert(address->sin6_port == htons(443));
+  assert(address->sin6_port == ::htons(443));
   assert(std::memcmp(&address->sin6_addr, &expected.sin6_addr,
                      sizeof(expected.sin6_addr)) == 0);
 }
@@ -162,7 +162,7 @@ void test_mutable_and_const_addr() {
 
   auto* raw = reinterpret_cast<sockaddr_in*>(ep.addr());
   assert(raw != nullptr);
-  raw->sin_port = htons(9090);
+  raw->sin_port = ::htons(9090);
   assert(ep.to_string() == "127.0.0.1:9090");
 
   const knet::endpoint& const_ep = ep;
@@ -380,7 +380,7 @@ void test_storage_copy_constructor() {
   assert(ep.socklen() == sizeof(storage));
   const auto* stored = reinterpret_cast<const sockaddr_in*>(ep.addr());
   assert(stored != nullptr);
-  assert(stored->sin_port == htons(4321));
+  assert(stored->sin_port == ::htons(4321));
   assert(stored->sin_addr.s_addr == sa.sin_addr.s_addr);
 }
 
