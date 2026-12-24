@@ -26,12 +26,13 @@ namespace {
 
 using namespace std::chrono_literals;
 
-static_assert(!std::is_copy_constructible_v<knet::acceptor>);
-static_assert(!std::is_copy_assignable_v<knet::acceptor>);
-static_assert(!std::is_move_constructible_v<knet::acceptor>);
-static_assert(!std::is_move_assignable_v<knet::acceptor>);
-static_assert(std::is_base_of_v<std::enable_shared_from_this<knet::acceptor>,
-                                knet::acceptor>);
+static_assert(!std::is_copy_constructible_v<knet::tcp::acceptor>);
+static_assert(!std::is_copy_assignable_v<knet::tcp::acceptor>);
+static_assert(!std::is_move_constructible_v<knet::tcp::acceptor>);
+static_assert(!std::is_move_assignable_v<knet::tcp::acceptor>);
+static_assert(
+    std::is_base_of_v<std::enable_shared_from_this<knet::tcp::acceptor>,
+                      knet::tcp::acceptor>);
 
 knet::endpoint loopback_endpoint(std::uint16_t port) {
   return REQUIRE_VALUE(knet::endpoint::in4("127.0.0.1", port));
@@ -58,7 +59,7 @@ void test_constructor_binding_and_empty_callback() {
 
   bool bind_failed = false;
   try {
-    auto rejected = std::make_shared<knet::acceptor>(
+    auto rejected = std::make_shared<knet::tcp::acceptor>(
         loop, occupied, std::function<void(knet::socket&&)>{});
     (void)rejected;
   } catch (const std::system_error& error) {
@@ -71,7 +72,7 @@ void test_constructor_binding_and_empty_callback() {
   REQUIRE(bind_failed);
 
   const auto port = reserve_tcp_port();
-  auto empty_callback = std::make_shared<knet::acceptor>(
+  auto empty_callback = std::make_shared<knet::tcp::acceptor>(
       loop, loopback_endpoint(port), std::function<void(knet::socket&&)>{});
   empty_callback->start_accept();
 
@@ -99,7 +100,7 @@ void test_accepts_connections_and_rearms_after_multishot() {
   std::vector<std::string> accepted_peers;
   bool callbacks_on_owner_thread = true;
 
-  auto server = std::make_shared<knet::acceptor>(
+  auto server = std::make_shared<knet::tcp::acceptor>(
       loop, listen_endpoint, [&](knet::socket&& connection) {
         callbacks_on_owner_thread =
             callbacks_on_owner_thread && loop.owner_thread_check();
@@ -158,17 +159,17 @@ void test_stop_and_restart_accepting() {
   knet::eventloop loop;
   const auto listen_endpoint = loopback_endpoint(reserve_tcp_port());
   int accepted_count = 0;
-  std::shared_ptr<knet::acceptor> server;
+  std::shared_ptr<knet::tcp::acceptor> server;
 
-  server = std::make_shared<knet::acceptor>(loop, listen_endpoint,
-                                            [&](knet::socket&& connection) {
-                                              (void)connection;
-                                              ++accepted_count;
-                                              if (accepted_count == 1) {
-                                                server->stop_accept();
-                                              }
-                                              loop.stop();
-                                            });
+  server = std::make_shared<knet::tcp::acceptor>(
+      loop, listen_endpoint, [&](knet::socket&& connection) {
+        (void)connection;
+        ++accepted_count;
+        if (accepted_count == 1) {
+          server->stop_accept();
+        }
+        loop.stop();
+      });
 
   server->start_accept();
   knet::socket first(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
@@ -204,7 +205,7 @@ void test_stop_accept_from_non_owner_thread() {
   const auto listen_endpoint = loopback_endpoint(reserve_tcp_port());
   std::atomic<int> accepted_count{0};
 
-  auto server = std::make_shared<knet::acceptor>(
+  auto server = std::make_shared<knet::tcp::acceptor>(
       loop, listen_endpoint, [&](knet::socket&& connection) {
         (void)connection;
         accepted_count.fetch_add(1, std::memory_order_acq_rel);
@@ -264,7 +265,7 @@ void test_destructor_cancels_pending_accept() {
   int callbacks = 0;
 
   {
-    auto server = std::make_shared<knet::acceptor>(
+    auto server = std::make_shared<knet::tcp::acceptor>(
         loop, listen_endpoint, [&](knet::socket&& connection) {
           (void)connection;
           ++callbacks;

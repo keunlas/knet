@@ -15,7 +15,7 @@
 #include <system_error>
 #include <utility>
 
-namespace knet {
+namespace knet::tcp {
 
 namespace {
 
@@ -142,4 +142,4 @@ void acceptor::handle_error(const int errnum, const bool more) {
   }
 }
 
-}  // namespace knet
+}  // namespace knet::tcp
