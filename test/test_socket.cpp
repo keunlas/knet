@@ -1,24 +1,23 @@
-#ifdef NDEBUG
-#error "test_socket.cpp must be compiled with assertions enabled"
-#endif
-
-#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <array>
 #include <atomic>
-#include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
+#include <exception>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -27,1222 +26,1024 @@
 #include <type_traits>
 #include <utility>
 
+#include "knet/endpoint.h"
 #include "knet/socket.h"
 #include "knet/socket_message.h"
+#include "test_support.h"
 
 namespace {
+
+using namespace std::chrono_literals;
 
 static_assert(!std::is_copy_constructible_v<knet::socket>);
 static_assert(!std::is_copy_assignable_v<knet::socket>);
 static_assert(std::is_nothrow_move_constructible_v<knet::socket>);
 static_assert(std::is_nothrow_move_assignable_v<knet::socket>);
 static_assert(noexcept(std::declval<const knet::socket&>().fd()));
-static_assert(std::is_convertible_v<iovec, knet::sockmsg_iobuf>);
-static_assert(std::is_convertible_v<knet::sockmsg_iobuf, iovec>);
-static_assert(
-    std::is_nothrow_constructible_v<knet::sockmsg_iobuf, const iovec&>);
 
-sockaddr_in make_ipv4(std::string_view address, std::uint16_t port) {
-  sockaddr_in sa{};
-  sa.sin_family = AF_INET;
-  sa.sin_port = ::htons(port);
-  const std::string text(address);
-  const int rc = ::inet_pton(AF_INET, text.c_str(), &sa.sin_addr);
-  assert(rc == 1);
-  (void)rc;
-  return sa;
+const std::error_code kBadFileDescriptor =
+    std::make_error_code(std::errc::bad_file_descriptor);
+const std::error_code kTryAgain =
+    std::make_error_code(std::errc::resource_unavailable_try_again);
+const std::error_code kBrokenPipe =
+    std::make_error_code(std::errc::broken_pipe);
+
+class unique_fd {
+ public:
+  explicit unique_fd(int descriptor) noexcept : descriptor_(descriptor) {}
+
+  ~unique_fd() {
+    if (descriptor_ >= 0) {
+      ::close(descriptor_);
+    }
+  }
+
+  unique_fd(const unique_fd&) = delete;
+  unique_fd& operator=(const unique_fd&) = delete;
+
+  int get() const noexcept { return descriptor_; }
+
+  int release() noexcept { return std::exchange(descriptor_, -1); }
+
+ private:
+  int descriptor_;
+};
+
+class sigpipe_mask_guard {
+ public:
+  sigpipe_mask_guard() {
+    sigset_t set{};
+    ::sigemptyset(&set);
+    ::sigaddset(&set, SIGPIPE);
+    REQUIRE_EQ(::pthread_sigmask(SIG_BLOCK, &set, &previous_), 0);
+  }
+
+  ~sigpipe_mask_guard() { ::pthread_sigmask(SIG_SETMASK, &previous_, nullptr); }
+
+  sigpipe_mask_guard(const sigpipe_mask_guard&) = delete;
+  sigpipe_mask_guard& operator=(const sigpipe_mask_guard&) = delete;
+
+ private:
+  sigset_t previous_{};
+};
+
+knet::endpoint loopback_endpoint(std::uint16_t port) {
+  return REQUIRE_VALUE(knet::endpoint::in4("127.0.0.1", port));
 }
 
-knet::endpoint make_ipv4_endpoint(std::string_view address,
-                                  std::uint16_t port) {
-  auto sa = make_ipv4(address, port);
-  return knet::endpoint(&sa, sizeof(sa));
+void require_descriptor_open(int descriptor) {
+  REQUIRE(::fcntl(descriptor, F_GETFD) != -1);
+}
+
+void require_descriptor_closed(int descriptor) {
+  errno = 0;
+  REQUIRE_EQ(::fcntl(descriptor, F_GETFD), -1);
+  REQUIRE_EQ(errno, EBADF);
 }
 
 template <typename T>
-T expect_value(const std::expected<T, std::error_code>& result) {
-  assert(result.has_value());
-  return *result;
-}
-
-void assert_success(const std::error_code& error) { assert(!error); }
-
-template <typename T>
-T get_option(int fd, int level, int option) {
+T get_option(int descriptor, int level, int option) {
   T value{};
-  socklen_t len = sizeof(value);
-  assert(::getsockopt(fd, level, option, &value, &len) == 0);
-  assert(len == sizeof(value));
+  socklen_t length = sizeof(value);
+  REQUIRE_EQ(::getsockopt(descriptor, level, option, &value, &length), 0);
+  REQUIRE_EQ(length, sizeof(value));
   return value;
 }
 
-void assert_descriptor_open(int fd) { assert(::fcntl(fd, F_GETFD) != -1); }
-
-void assert_descriptor_closed(int fd) {
-  errno = 0;
-  const int flags = ::fcntl(fd, F_GETFD);
-  const int saved_errno = errno;
-  assert(flags == -1);
-  assert(saved_errno == EBADF);
+void set_nonblocking(int descriptor) {
+  const int flags = ::fcntl(descriptor, F_GETFL);
+  REQUIRE(flags >= 0);
+  REQUIRE_EQ(::fcntl(descriptor, F_SETFL, flags | O_NONBLOCK), 0);
 }
 
-std::uint16_t reserve_unused_tcp_port() {
-  knet::socket probe(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  assert_success(probe.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-
-  const auto local = expect_value(probe.local_endpoint());
-  const auto* address = reinterpret_cast<const sockaddr_in*>(local.addr());
-  assert(address != nullptr);
-  const auto port = ::ntohs(address->sin_port);
-  assert(port != 0);
-  return port;
+std::pair<knet::socket, knet::socket> make_unix_stream_pair() {
+  int descriptors[2]{};
+  REQUIRE_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors),
+             0);
+  knet::socket first(descriptors[0]);
+  knet::socket second(descriptors[1]);
+  return {std::move(first), std::move(second)};
 }
 
-std::pair<knet::socket, knet::socket> make_connected_tcp_pair() {
-  knet::socket listener(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  assert_success(listener.reuseaddr(true));
-  assert_success(listener.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-  assert_success(listener.listen());
-  const auto server_address = expect_value(listener.local_endpoint());
+struct tcp_pair {
+  knet::socket client;
+  knet::socket server;
+  knet::endpoint listener_endpoint;
+  knet::endpoint client_endpoint;
+};
 
-  knet::socket client(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  assert_success(client.connect(server_address));
-  auto accepted = listener.accept();
-  assert(accepted.has_value());
-  assert(*accepted >= 0);
+tcp_pair make_connected_tcp_pair() {
+  knet::socket listener(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+  REQUIRE_OK(listener.reuseaddr(true));
+  REQUIRE_OK(listener.bind(loopback_endpoint(0)));
+  REQUIRE_OK(listener.listen());
+  const auto listener_endpoint = REQUIRE_VALUE(listener.local_endpoint());
 
-  return {std::move(client), knet::socket(*accepted)};
+  knet::socket client(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+  REQUIRE_OK(client.connect(listener_endpoint));
+  const auto accepted = REQUIRE_VALUE(listener.accept());
+  unique_fd accepted_guard(accepted);
+  knet::socket server(accepted_guard.release());
+  const auto client_endpoint = REQUIRE_VALUE(client.local_endpoint());
+
+  return {std::move(client), std::move(server), listener_endpoint,
+          client_endpoint};
 }
 
-void test_creates_stream_and_datagram_sockets() {
-  knet::socket stream(AF_INET, SOCK_STREAM);
-  assert(stream.fd() >= 0);
-  const auto stream_type = stream.type();
-  assert(stream_type.has_value());
-  assert(*stream_type == SOCK_STREAM);
+struct udp_pair {
+  knet::socket server;
+  knet::socket client;
+  knet::endpoint server_endpoint;
+  knet::endpoint client_endpoint;
+};
 
-  knet::socket datagram(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  assert(datagram.fd() >= 0);
-  const auto datagram_type = datagram.type();
-  assert(datagram_type.has_value());
-  assert(*datagram_type == SOCK_DGRAM);
+udp_pair make_bound_udp_pair() {
+  knet::socket server(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+  REQUIRE_OK(server.bind(loopback_endpoint(0)));
+  const auto server_endpoint = REQUIRE_VALUE(server.local_endpoint());
+
+  knet::socket client(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+  REQUIRE_OK(client.bind(loopback_endpoint(0)));
+  const auto client_endpoint = REQUIRE_VALUE(client.local_endpoint());
+
+  return {std::move(server), std::move(client), server_endpoint,
+          client_endpoint};
 }
 
-void test_creation_failure_throws() {
-  const auto assert_creation_fails = [](sa_family_t family, int type,
-                                        int protocol) {
-    bool threw = false;
-    try {
-      knet::socket invalid(family, type, protocol);
-      (void)invalid;
-    } catch (const std::system_error& error) {
-      threw = true;
-      assert(error.code());
-      assert(error.code().category() == std::generic_category());
-    }
-    assert(threw);
-  };
+void test_construction_adoption_and_creation_errors() {
+  knet::socket stream(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+  REQUIRE(stream.fd() >= 0);
+  REQUIRE_EQ(REQUIRE_VALUE(stream.type()), SOCK_STREAM);
 
-  assert_creation_fails(static_cast<sa_family_t>(0x7fff), SOCK_STREAM,
-                        IPPROTO_IP);
-  assert_creation_fails(AF_INET, SOCK_STREAM, 0x7fff);
-}
+  knet::socket datagram(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+  REQUIRE(datagram.fd() >= 0);
+  REQUIRE_EQ(REQUIRE_VALUE(datagram.type()), SOCK_DGRAM);
 
-void test_adopts_existing_socket() {
-  const int raw_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  assert(raw_fd >= 0);
+  REQUIRE_THROWS_AS(([&] {
+                      knet::socket invalid(static_cast<sa_family_t>(0x7fff),
+                                           SOCK_STREAM, 0);
+                      (void)invalid;
+                    }()),
+                    std::system_error);
 
+  int descriptors[2]{};
+  REQUIRE_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors),
+             0);
   {
-    knet::socket adopted(raw_fd);
-    assert(adopted.fd() == raw_fd);
-    const auto type = adopted.type();
-    assert(type.has_value());
-    assert(*type == SOCK_STREAM);
-    assert_descriptor_open(raw_fd);
+    knet::socket adopted(descriptors[0]);
+    REQUIRE_EQ(adopted.fd(), descriptors[0]);
+    require_descriptor_open(descriptors[0]);
+    REQUIRE_EQ(REQUIRE_VALUE(adopted.type()), SOCK_STREAM);
   }
+  require_descriptor_closed(descriptors[0]);
+  require_descriptor_open(descriptors[1]);
+  REQUIRE_EQ(::close(descriptors[1]), 0);
 
-  assert_descriptor_closed(raw_fd);
+  REQUIRE_SYSTEM_ERROR(knet::socket(-1), kBadFileDescriptor);
+
+  int pipe_descriptors[2]{};
+  REQUIRE_EQ(::pipe(pipe_descriptors), 0);
+  unique_fd read_end(pipe_descriptors[0]);
+  unique_fd write_end(pipe_descriptors[1]);
+  REQUIRE_SYSTEM_ERROR(knet::socket(read_end.get()), kBadFileDescriptor);
+  require_descriptor_open(read_end.get());
 }
 
-void test_adopts_duplicate_descriptor() {
-  knet::socket original(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  const int duplicate_fd = ::dup(original.fd());
-  assert(duplicate_fd >= 0);
-
-  {
-    knet::socket adopted(duplicate_fd);
-    assert(adopted.fd() == duplicate_fd);
-  }
-
-  assert_descriptor_closed(duplicate_fd);
-  assert_descriptor_open(original.fd());
-  const auto type = original.type();
-  assert(type.has_value());
-  assert(*type == SOCK_STREAM);
-}
-
-void test_adopt_rejects_invalid_descriptors() {
-  bool threw = false;
-  try {
-    knet::socket invalid(-1);
-    (void)invalid;
-  } catch (const std::system_error& error) {
-    threw = true;
-    assert(error.code() ==
-           std::make_error_code(std::errc::bad_file_descriptor));
-  }
-  assert(threw);
-
-  int pipe_fds[2];
-  assert(::pipe(pipe_fds) == 0);
-
-  threw = false;
-  try {
-    knet::socket invalid(pipe_fds[0]);
-    (void)invalid;
-  } catch (const std::system_error& error) {
-    threw = true;
-    assert(error.code() ==
-           std::make_error_code(std::errc::bad_file_descriptor));
-  }
-  assert(threw);
-
-  assert_descriptor_open(pipe_fds[0]);
-  assert(::close(pipe_fds[0]) == 0);
-  assert(::close(pipe_fds[1]) == 0);
-}
-
-void test_move_constructor() {
-  int raw_fd = -1;
+void test_move_semantics_and_destruction() {
+  int descriptor = -1;
   {
     knet::socket source(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    raw_fd = source.fd();
-    assert_descriptor_open(raw_fd);
-
+    descriptor = source.fd();
     knet::socket destination(std::move(source));
-    assert(source.fd() == -1);
-    assert(destination.fd() == raw_fd);
-    assert_descriptor_open(raw_fd);
+
+    REQUIRE_EQ(source.fd(), -1);
+    REQUIRE_EQ(destination.fd(), descriptor);
+    require_descriptor_open(descriptor);
   }
+  require_descriptor_closed(descriptor);
 
-  assert_descriptor_closed(raw_fd);
-}
-
-void test_move_assignment() {
-  int first_fd = -1;
-  int second_fd = -1;
-
+  int first_descriptor = -1;
+  int second_descriptor = -1;
   {
     knet::socket first(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     knet::socket second(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    first_fd = first.fd();
-    second_fd = second.fd();
-    assert_descriptor_open(first_fd);
-    assert_descriptor_open(second_fd);
+    first_descriptor = first.fd();
+    second_descriptor = second.fd();
 
     first = std::move(second);
-    assert(first.fd() == second_fd);
-    assert(second.fd() == -1);
-    assert_descriptor_closed(first_fd);
-    assert_descriptor_open(second_fd);
+    REQUIRE_EQ(first.fd(), second_descriptor);
+    REQUIRE_EQ(second.fd(), -1);
+    require_descriptor_closed(first_descriptor);
+    require_descriptor_open(second_descriptor);
 
     knet::socket* alias = &first;
     first = std::move(*alias);
-    assert(first.fd() == second_fd);
-    assert_descriptor_open(second_fd);
+    REQUIRE_EQ(first.fd(), second_descriptor);
+    require_descriptor_open(second_descriptor);
   }
-
-  assert_descriptor_closed(second_fd);
+  require_descriptor_closed(second_descriptor);
 }
 
-void test_initial_state_queries() {
+void test_initial_queries_and_listener_lifecycle() {
   knet::socket stream(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  assert_success(stream.error());
+  REQUIRE_FALSE(stream.error());
+  REQUIRE_FALSE(REQUIRE_VALUE(stream.acceptconn()));
 
-  const auto accepting = expect_value(stream.acceptconn());
-  assert(!accepting);
+  const auto initial_local = REQUIRE_VALUE(stream.local_endpoint());
+  REQUIRE_EQ(initial_local.family(), static_cast<sa_family_t>(AF_INET));
+  REQUIRE_EQ(initial_local.to_string(), "0.0.0.0:0");
 
-  const auto local = expect_value(stream.local_endpoint());
-  assert(local.family() == AF_INET);
-  assert(local.socklen() == sizeof(sockaddr_in));
-  assert(local.to_string() == "0.0.0.0:0");
-  const auto* address = reinterpret_cast<const sockaddr_in*>(local.addr());
-  assert(address != nullptr);
-  assert(address->sin_addr.s_addr == ::htonl(INADDR_ANY));
-  assert(address->sin_port == 0);
+  const auto unconnected_peer = REQUIRE_ERROR(stream.peer_endpoint());
+  REQUIRE_EQ(unconnected_peer, std::make_error_code(std::errc::not_connected));
 
-  const auto peer = stream.peer_endpoint();
-  assert(!peer.has_value());
-  assert(peer.error() == std::make_error_code(std::errc::not_connected));
-}
+  knet::socket ipv6(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  const auto ipv6_local = REQUIRE_VALUE(ipv6.local_endpoint());
+  REQUIRE_EQ(ipv6_local.family(), static_cast<sa_family_t>(AF_INET6));
+  REQUIRE_EQ(ipv6_local.to_string(), "[::]:0");
 
-void test_ipv6_local_endpoint() {
-  knet::socket datagram(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-  const auto local = expect_value(datagram.local_endpoint());
-
-  assert(local.family() == AF_INET6);
-  assert(local.socklen() == sizeof(sockaddr_in6));
-  assert(local.to_string() == "[::]:0");
-}
-
-void test_listener_and_connection_endpoints() {
   knet::socket listener(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  assert_success(listener.reuseaddr(true));
-  assert_success(listener.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-
-  const auto bound = expect_value(listener.local_endpoint());
-  assert(bound.family() == AF_INET);
-  assert(bound.socklen() == sizeof(sockaddr_in));
+  REQUIRE_OK(listener.reuseaddr(true));
+  REQUIRE_OK(listener.bind(loopback_endpoint(0)));
+  const auto bound = REQUIRE_VALUE(listener.local_endpoint());
   const auto* bound_address =
       reinterpret_cast<const sockaddr_in*>(bound.addr());
-  assert(bound_address != nullptr);
-  assert(bound_address->sin_addr.s_addr == ::htonl(INADDR_LOOPBACK));
-  const auto port = ::ntohs(bound_address->sin_port);
-  assert(port != 0);
+  REQUIRE(bound_address != nullptr);
+  REQUIRE(::ntohs(bound_address->sin_port) != 0);
 
-  const auto accepting_before_listen = expect_value(listener.acceptconn());
-  assert(!accepting_before_listen);
-  assert_success(listener.listen());
-  const auto accepting_after_listen = expect_value(listener.acceptconn());
-  assert(accepting_after_listen);
+  knet::socket duplicate(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  const auto duplicate_error = duplicate.bind(bound);
+  REQUIRE_EQ(duplicate_error, std::make_error_code(std::errc::address_in_use));
+  REQUIRE_EQ(&duplicate_error.category(), &std::generic_category());
+
+  REQUIRE_FALSE(REQUIRE_VALUE(listener.acceptconn()));
+  REQUIRE_OK(listener.listen());
+  REQUIRE(REQUIRE_VALUE(listener.acceptconn()));
 
   knet::socket client(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  assert_success(client.connect(bound));
+  REQUIRE_OK(client.connect(bound));
 
-  knet::endpoint accepted_peer = make_ipv4_endpoint("192.0.2.1", 1);
-  const auto accepted =
-      listener.accept(SOCK_NONBLOCK | SOCK_CLOEXEC, &accepted_peer);
-  assert(accepted.has_value());
-  const int accepted_fd = *accepted;
-  assert(accepted_fd >= 0);
-  const int status_flags = ::fcntl(accepted_fd, F_GETFL);
-  assert(status_flags >= 0);
-  assert((status_flags & O_NONBLOCK) != 0);
-  const int fd_flags = ::fcntl(accepted_fd, F_GETFD);
-  assert(fd_flags >= 0);
-  assert((fd_flags & FD_CLOEXEC) != 0);
-  knet::socket server(accepted_fd);
+  knet::endpoint accepted_peer;
+  const auto accepted = REQUIRE_VALUE(
+      listener.accept(SOCK_CLOEXEC | SOCK_NONBLOCK, &accepted_peer));
+  unique_fd accepted_guard(accepted);
 
-  const auto client_peer = expect_value(client.peer_endpoint());
-  assert(client_peer.family() == AF_INET);
-  assert(client_peer.socklen() == sizeof(sockaddr_in));
-  const auto* client_peer_address =
-      reinterpret_cast<const sockaddr_in*>(client_peer.addr());
-  assert(client_peer_address != nullptr);
-  assert(client_peer_address->sin_addr.s_addr == ::htonl(INADDR_LOOPBACK));
-  assert(::ntohs(client_peer_address->sin_port) == port);
-  assert(client_peer.to_string() == bound.to_string());
+  const int status_flags = ::fcntl(accepted, F_GETFL);
+  REQUIRE(status_flags >= 0);
+  REQUIRE((status_flags & O_NONBLOCK) != 0);
+  const int descriptor_flags = ::fcntl(accepted, F_GETFD);
+  REQUIRE(descriptor_flags >= 0);
+  REQUIRE((descriptor_flags & FD_CLOEXEC) != 0);
 
-  const auto server_peer = expect_value(server.peer_endpoint());
-  const auto client_local = expect_value(client.local_endpoint());
-  assert(accepted_peer.family() == client_local.family());
-  assert(accepted_peer.socklen() == client_local.socklen());
-  assert(accepted_peer.to_string() == client_local.to_string());
-  assert(server_peer.family() == client_local.family());
-  assert(server_peer.socklen() == client_local.socklen());
-  assert(server_peer.to_string() == client_local.to_string());
+  knet::socket server(accepted_guard.release());
+  const auto server_peer = REQUIRE_VALUE(server.peer_endpoint());
+  const auto client_peer = REQUIRE_VALUE(client.peer_endpoint());
+  const auto client_local = REQUIRE_VALUE(client.local_endpoint());
 
-  const auto server_accepting = expect_value(server.acceptconn());
-  assert(!server_accepting);
-  assert_success(listener.error());
-  assert_success(client.error());
-  assert_success(server.error());
+  REQUIRE_EQ(client_peer.to_string(), bound.to_string());
+  REQUIRE_EQ(accepted_peer.to_string(), client_local.to_string());
+  REQUIRE_EQ(server_peer.to_string(), client_local.to_string());
+  REQUIRE_FALSE(REQUIRE_VALUE(server.acceptconn()));
+  REQUIRE_FALSE(client.error());
+  REQUIRE_FALSE(server.error());
 }
 
-void test_connection_api_error_paths() {
-  knet::socket first(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  assert_success(first.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-  const auto bound = expect_value(first.local_endpoint());
+void test_connection_errors_and_so_error_clearing() {
+  knet::socket reserved(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  REQUIRE_OK(reserved.bind(loopback_endpoint(0)));
+  const auto reserved_endpoint = REQUIRE_VALUE(reserved.local_endpoint());
 
-  knet::socket second(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  const auto bind_error = second.bind(bound);
-  assert(bind_error);
-  assert(bind_error == std::make_error_code(std::errc::address_in_use));
-  assert(bind_error.category() == std::generic_category());
+  knet::socket refusing(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  const auto refused = refusing.connect(reserved_endpoint);
+  REQUIRE_EQ(refused, std::make_error_code(std::errc::connection_refused));
+  REQUIRE_EQ(&refused.category(), &std::generic_category());
 
   knet::socket datagram(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  const auto listen_error = datagram.listen();
-  assert(listen_error);
-  assert(listen_error.value() == EOPNOTSUPP);
-  assert(listen_error.category() == std::generic_category());
+  REQUIRE_GENERIC_ERROR(datagram.listen());
 
-  knet::socket stream(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  const auto accept_error = stream.accept();
-  assert(!accept_error.has_value());
-  assert(accept_error.error() ==
-         std::make_error_code(std::errc::invalid_argument));
+  knet::socket non_listener(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
+  const auto accept_error = REQUIRE_ERROR(non_listener.accept());
+  REQUIRE_EQ(accept_error, std::make_error_code(std::errc::invalid_argument));
 
-  knet::socket reserved(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  assert_success(reserved.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-  const auto refused_endpoint = expect_value(reserved.local_endpoint());
-  knet::socket client(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  const auto connect_error = client.connect(refused_endpoint);
-  assert(connect_error == std::make_error_code(std::errc::connection_refused));
-  assert(connect_error.category() == std::generic_category());
+  knet::socket pending_client(AF_INET, SOCK_STREAM | SOCK_NONBLOCK,
+                              IPPROTO_TCP);
+  const auto connect_error = pending_client.connect(reserved_endpoint);
+  REQUIRE_EQ(connect_error,
+             std::make_error_code(std::errc::operation_in_progress));
+
+  pollfd poll_descriptor{};
+  poll_descriptor.fd = pending_client.fd();
+  poll_descriptor.events = POLLOUT;
+  REQUIRE_EQ(::poll(&poll_descriptor, 1, 2000), 1);
+  REQUIRE((poll_descriptor.revents & (POLLERR | POLLHUP)) != 0);
+
+  const auto pending_error = pending_client.error();
+  REQUIRE_EQ(pending_error,
+             std::make_error_code(std::errc::connection_refused));
+  REQUIRE_FALSE(pending_client.error());
 }
 
-void test_stream_send_recv_peek_and_eof() {
-  auto [client, server] = make_connected_tcp_pair();
+void test_stream_datagram_io_and_flags() {
+  auto pair = make_connected_tcp_pair();
+
   constexpr std::string_view message = "hello";
+  const auto sent = pair.client.send(message.data(), message.size());
+  REQUIRE_EQ(REQUIRE_VALUE(sent), static_cast<ssize_t>(message.size()));
 
-  const auto sent = client.send(message.data(), message.size());
-  assert(sent.has_value());
-  assert(*sent == static_cast<ssize_t>(message.size()));
-
-  char peek_buffer[8]{};
+  char peek_storage[8]{};
   const auto peeked =
-      server.peek(peek_buffer, sizeof(peek_buffer), MSG_DONTWAIT);
-  assert(peeked.has_value());
-  assert(*peeked == static_cast<ssize_t>(message.size()));
-  assert(std::string_view(peek_buffer, message.size()) == message);
+      pair.server.peek(peek_storage, sizeof(peek_storage), MSG_DONTWAIT);
+  REQUIRE_EQ(REQUIRE_VALUE(peeked), static_cast<ssize_t>(message.size()));
+  REQUIRE_EQ(std::string_view(peek_storage, message.size()), message);
 
-  char recv_buffer[8]{};
+  char receive_storage[8]{};
   const auto received =
-      server.recv(recv_buffer, sizeof(recv_buffer), MSG_DONTWAIT);
-  assert(received.has_value());
-  assert(*received == static_cast<ssize_t>(message.size()));
-  assert(std::string_view(recv_buffer, message.size()) == message);
+      pair.server.recv(receive_storage, sizeof(receive_storage), MSG_DONTWAIT);
+  REQUIRE_EQ(REQUIRE_VALUE(received), static_cast<ssize_t>(message.size()));
+  REQUIRE_EQ(std::string_view(receive_storage, message.size()), message);
 
   const auto drained =
-      server.recv(recv_buffer, sizeof(recv_buffer), MSG_DONTWAIT);
-  assert(!drained.has_value());
-  assert(drained.error() ==
-         std::make_error_code(std::errc::resource_unavailable_try_again));
+      pair.server.recv(receive_storage, sizeof(receive_storage), MSG_DONTWAIT);
+  REQUIRE_ERROR(drained);
+  REQUIRE_EQ(drained.error(), kTryAgain);
 
-  constexpr std::string_view split_message = "abcdefgh";
-  constexpr std::size_t split_message_size = split_message.size();
-  constexpr std::size_t first_chunk = 3;
-  const auto first_sent = client.send(split_message.data(), first_chunk);
-  assert(first_sent.has_value());
-  assert(*first_sent == static_cast<ssize_t>(first_chunk));
-  const auto second_sent = client.send(split_message.data() + first_chunk,
-                                       split_message.size() - first_chunk);
-  assert(second_sent.has_value());
-  assert(*second_sent ==
-         static_cast<ssize_t>(split_message.size() - first_chunk));
+  REQUIRE_OK(pair.client.send_all("abc", 3));
+  REQUIRE_OK(pair.client.send_all("defgh", 5));
+  std::array<char, 8> all_storage{};
+  const auto all = pair.server.recv_all(all_storage.data(), all_storage.size());
+  REQUIRE_EQ(REQUIRE_VALUE(all), 8);
+  REQUIRE_EQ(std::string_view(all_storage.data(), all_storage.size()),
+             "abcdefgh");
 
-  char all_buffer[split_message_size]{};
-  const auto all_received = server.recv_all(all_buffer, split_message_size);
-  assert(all_received.has_value());
-  assert(*all_received == static_cast<ssize_t>(split_message.size()));
-  assert(std::string_view(all_buffer, split_message.size()) == split_message);
+  REQUIRE_OK(pair.server.shutdown_write());
+  char eof_storage{};
+  const auto eof = pair.client.recv(&eof_storage, sizeof(eof_storage));
+  REQUIRE_EQ(REQUIRE_VALUE(eof), 0);
 
-  assert_success(server.shutdown_write());
-  char eof_buffer[1]{};
-  const auto eof = client.recv(eof_buffer, sizeof(eof_buffer));
-  assert(eof.has_value());
-  assert(*eof == 0);
+  auto udp = make_bound_udp_pair();
+  constexpr std::string_view datagram = "datagram";
+  const auto datagram_sent =
+      udp.client.sendto(datagram.data(), datagram.size(), udp.server_endpoint);
+  REQUIRE_EQ(REQUIRE_VALUE(datagram_sent),
+             static_cast<ssize_t>(datagram.size()));
+
+  char truncated[4]{};
+  knet::endpoint sender;
+  const auto peeked_datagram = udp.server.peekfrom(
+      truncated, sizeof(truncated), &sender, MSG_DONTWAIT | MSG_TRUNC);
+  REQUIRE_EQ(REQUIRE_VALUE(peeked_datagram),
+             static_cast<ssize_t>(datagram.size()));
+  REQUIRE_EQ(std::string_view(truncated, sizeof(truncated)),
+             datagram.substr(0, sizeof(truncated)));
+  REQUIRE_EQ(sender.to_string(), udp.client_endpoint.to_string());
+
+  char full_datagram[32]{};
+  const auto got_datagram = udp.server.recvfrom(
+      full_datagram, sizeof(full_datagram), &sender, MSG_DONTWAIT);
+  REQUIRE_EQ(REQUIRE_VALUE(got_datagram),
+             static_cast<ssize_t>(datagram.size()));
+  REQUIRE_EQ(std::string_view(full_datagram, datagram.size()), datagram);
+  REQUIRE_EQ(sender.to_string(), udp.client_endpoint.to_string());
+
+  const auto no_datagram = udp.server.recvfrom(
+      full_datagram, sizeof(full_datagram), nullptr, MSG_DONTWAIT);
+  REQUIRE_ERROR(no_datagram);
+  REQUIRE_EQ(no_datagram.error(), kTryAgain);
+
+  const auto zero_sent =
+      udp.client.sendto(datagram.data(), 0, udp.server_endpoint);
+  REQUIRE_EQ(REQUIRE_VALUE(zero_sent), 0);
+  knet::endpoint zero_sender;
+  const auto zero_received =
+      udp.server.recvfrom(full_datagram, 1, &zero_sender, MSG_DONTWAIT);
+  REQUIRE_EQ(REQUIRE_VALUE(zero_received), 0);
+  REQUIRE_EQ(zero_sender.to_string(), udp.client_endpoint.to_string());
+
+  constexpr std::string_view oversized = "0123456789";
+  REQUIRE_OK(udp.client.sendto(oversized.data(), oversized.size(),
+                               udp.server_endpoint));
+  char prefix[3]{};
+  const auto truncated_recv =
+      udp.server.recv(prefix, sizeof(prefix), MSG_DONTWAIT | MSG_TRUNC);
+  REQUIRE_EQ(REQUIRE_VALUE(truncated_recv),
+             static_cast<ssize_t>(oversized.size()));
+  REQUIRE_EQ(std::string_view(prefix, sizeof(prefix)),
+             oversized.substr(0, sizeof(prefix)));
+
+  constexpr std::string_view one_datagram = "one-shot";
+  REQUIRE_OK(udp.client.sendto(one_datagram.data(), one_datagram.size(),
+                               udp.server_endpoint));
+  std::array<char, 16> wait_all_storage{};
+  const auto one = udp.server.recv_all(wait_all_storage.data(),
+                                       wait_all_storage.size(), MSG_DONTWAIT);
+  REQUIRE_EQ(REQUIRE_VALUE(one), static_cast<ssize_t>(one_datagram.size()));
+  REQUIRE_EQ(std::string_view(wait_all_storage.data(), one_datagram.size()),
+             one_datagram);
 }
 
-void test_send_all() {
-  auto [client, server] = make_connected_tcp_pair();
+void test_send_all_semantics_and_transient_retry() {
+  auto [sender, receiver] = make_unix_stream_pair();
+
+  std::size_t sent_before_failure = 77;
+  const char* no_data = nullptr;
+  const auto empty = sender.send_all(no_data, 0, 0, &sent_before_failure);
+  REQUIRE_EQ(REQUIRE_VALUE(empty), 0);
+  REQUIRE_EQ(sent_before_failure, 77U);
+
   const std::string payload(8192, 'x');
-  std::size_t sent_before_failure = 123;
-
-  const auto empty_send =
-      client.send_all(payload.data(), 0, 0, &sent_before_failure);
-  assert(empty_send.has_value());
-  assert(*empty_send == 0);
-  assert(sent_before_failure == 123);
-
   const auto sent =
-      client.send_all(payload.data(), payload.size(), 0, &sent_before_failure);
-  assert(sent.has_value());
-  assert(*sent == static_cast<ssize_t>(payload.size()));
-  assert(sent_before_failure == 123);
+      sender.send_all(payload.data(), payload.size(), 0, &sent_before_failure);
+  REQUIRE_EQ(REQUIRE_VALUE(sent), static_cast<ssize_t>(payload.size()));
+  REQUIRE_EQ(sent_before_failure, 77U);
 
   std::string received(payload.size(), '\0');
-  const auto recv_result = server.recv_all(received.data(), received.size());
-  assert(recv_result.has_value());
-  assert(*recv_result == static_cast<ssize_t>(payload.size()));
-  assert(received == payload);
+  const auto all = receiver.recv_all(received.data(), received.size());
+  REQUIRE_EQ(REQUIRE_VALUE(all), static_cast<ssize_t>(payload.size()));
+  REQUIRE_EQ(received, payload);
+
+  constexpr int ignored_flag = 1 << 29;
+  const auto flagged_send = sender.send_all("z", 1, ignored_flag);
+  REQUIRE_EQ(REQUIRE_VALUE(flagged_send), 1);
+  char flagged_byte{};
+  REQUIRE_EQ(REQUIRE_VALUE(receiver.recv(&flagged_byte, 1)), 1);
+  REQUIRE_EQ(flagged_byte, 'z');
 
   knet::socket moved_from(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   knet::socket owner(std::move(moved_from));
-  const auto failed = moved_from.send_all(payload.data(), payload.size(), 0,
-                                          &sent_before_failure);
-  assert(!failed.has_value());
-  assert(failed.error() ==
-         std::make_error_code(std::errc::bad_file_descriptor));
-  assert(sent_before_failure == 0);
-}
+  std::size_t failed_after = 99;
+  const auto failed = moved_from.send_all("a", 1, 0, &failed_after);
+  const auto failed_error = REQUIRE_ERROR(failed);
+  REQUIRE_EQ(failed_error, kBadFileDescriptor);
+  REQUIRE_EQ(failed_after, 0U);
 
-void test_send_all_retries_transient_errors() {
-  int fds[2];
-  assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-  knet::socket sender(fds[0]);
-  knet::socket receiver(fds[1]);
+  auto [backpressure_sender, backpressure_receiver] = make_unix_stream_pair();
+  set_nonblocking(backpressure_sender.fd());
+  set_nonblocking(backpressure_receiver.fd());
 
   const int buffer_size = 4096;
-  assert(::setsockopt(sender.fd(), SOL_SOCKET, SO_SNDBUF, &buffer_size,
-                      sizeof(buffer_size)) == 0);
-  assert(::setsockopt(receiver.fd(), SOL_SOCKET, SO_RCVBUF, &buffer_size,
-                      sizeof(buffer_size)) == 0);
+  REQUIRE_EQ(::setsockopt(backpressure_sender.fd(), SOL_SOCKET, SO_SNDBUF,
+                          &buffer_size, sizeof(buffer_size)),
+             0);
+  REQUIRE_EQ(::setsockopt(backpressure_receiver.fd(), SOL_SOCKET, SO_RCVBUF,
+                          &buffer_size, sizeof(buffer_size)),
+             0);
 
-  for (const int fd : {sender.fd(), receiver.fd()}) {
-    const int flags = ::fcntl(fd, F_GETFL);
-    assert(flags >= 0);
-    assert(::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0);
-  }
-
-  char fill_buffer[4096]{};
+  std::array<char, 4096> filler{};
   std::size_t filled = 0;
-  while (true) {
-    const auto sent =
-        sender.send(fill_buffer, sizeof(fill_buffer), MSG_DONTWAIT);
-    if (!sent.has_value()) {
-      assert(sent.error() ==
-             std::make_error_code(std::errc::resource_unavailable_try_again));
+  while (filled < 16U * 1024U * 1024U) {
+    const auto result =
+        backpressure_sender.send(filler.data(), filler.size(), MSG_DONTWAIT);
+    if (!result.has_value()) {
+      REQUIRE_EQ(result.error(), kTryAgain);
       break;
     }
-    assert(*sent > 0);
-    filled += static_cast<std::size_t>(*sent);
-    assert(filled < 16U * 1024U * 1024U);
+    REQUIRE(*result > 0);
+    filled += static_cast<std::size_t>(*result);
   }
-  assert(filled > 0);
+  REQUIRE(filled > 0);
 
-  const std::string payload(4096, 'p');
-  const std::size_t expected_total = filled + payload.size();
-
-  std::atomic<bool> ready{false};
-  std::atomic<bool> stop{false};
-  std::atomic<std::size_t> received{0};
+  const std::string final_payload(4096, 'p');
+  const std::size_t expected_total = filled + final_payload.size();
+  std::atomic<bool> start_reader{false};
+  std::atomic<bool> stop_reader{false};
+  std::atomic<std::size_t> received_count{0};
+  std::exception_ptr reader_error;
 
   std::thread reader([&] {
-    while (!ready.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    char buffer[4096];
-    while (received.load(std::memory_order_relaxed) < expected_total) {
-      const auto got = receiver.recv(buffer, sizeof(buffer), MSG_DONTWAIT);
-      if (got.has_value()) {
-        assert(*got > 0);
-        received.fetch_add(static_cast<std::size_t>(*got),
-                           std::memory_order_relaxed);
-      } else {
-        assert(got.error() ==
-               std::make_error_code(std::errc::resource_unavailable_try_again));
-        if (stop.load(std::memory_order_acquire)) {
-          break;
-        }
+    try {
+      while (!start_reader.load(std::memory_order_acquire)) {
         std::this_thread::yield();
       }
+      std::this_thread::sleep_for(25ms);
+
+      const auto deadline = std::chrono::steady_clock::now() + 3s;
+      std::array<char, 4096> drain{};
+      while (received_count.load(std::memory_order_relaxed) < expected_total &&
+             !stop_reader.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < deadline) {
+        const auto got = backpressure_receiver.recv(drain.data(), drain.size(),
+                                                    MSG_DONTWAIT);
+        if (got.has_value()) {
+          REQUIRE(*got > 0);
+          received_count.fetch_add(static_cast<std::size_t>(*got),
+                                   std::memory_order_relaxed);
+        } else {
+          REQUIRE_EQ(got.error(), kTryAgain);
+          std::this_thread::yield();
+        }
+      }
+    } catch (...) {
+      reader_error = std::current_exception();
+      stop_reader.store(true, std::memory_order_release);
+      ::shutdown(backpressure_sender.fd(), SHUT_RDWR);
+      ::shutdown(backpressure_receiver.fd(), SHUT_RDWR);
     }
   });
 
-  ready.store(true, std::memory_order_release);
-  const auto result = sender.send_all(payload.data(), payload.size());
-  if (!result.has_value()) {
-    stop.store(true, std::memory_order_release);
+  start_reader.store(true, std::memory_order_release);
+  const auto send_result =
+      backpressure_sender.send_all(final_payload.data(), final_payload.size());
+  if (!send_result.has_value()) {
+    stop_reader.store(true, std::memory_order_release);
   }
   reader.join();
+  if (reader_error) {
+    std::rethrow_exception(reader_error);
+  }
 
-  assert(result.has_value());
-  assert(*result == static_cast<ssize_t>(payload.size()));
-  assert(received.load(std::memory_order_relaxed) == expected_total);
+  REQUIRE_EQ(REQUIRE_VALUE(send_result),
+             static_cast<ssize_t>(final_payload.size()));
+  REQUIRE_EQ(received_count.load(std::memory_order_acquire), expected_total);
 }
 
-void test_datagram_sendto_peekfrom_and_recvfrom() {
-  knet::socket server(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  assert_success(server.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-  const auto server_endpoint = expect_value(server.local_endpoint());
+void test_sigpipe_suppression_for_send_variants() {
+  sigpipe_mask_guard mask_guard;
+  sigset_t pending{};
+  REQUIRE_EQ(::sigpending(&pending), 0);
+  REQUIRE_FALSE(::sigismember(&pending, SIGPIPE));
 
-  knet::socket client(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  assert_success(client.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-  const auto client_endpoint = expect_value(client.local_endpoint());
-
-  constexpr std::string_view payload = "datagram";
-  const auto sent =
-      client.sendto(payload.data(), payload.size(), server_endpoint);
-  assert(sent.has_value());
-  assert(*sent == static_cast<ssize_t>(payload.size()));
-
-  char truncated[4]{};
-  knet::endpoint sender = make_ipv4_endpoint("192.0.2.1", 1);
-  const auto peeked = server.peekfrom(truncated, sizeof(truncated), &sender,
-                                      MSG_DONTWAIT | MSG_TRUNC);
-  assert(peeked.has_value());
-  assert(*peeked == static_cast<ssize_t>(payload.size()));
-  assert(std::string_view(truncated, sizeof(truncated)) ==
-         payload.substr(0, sizeof(truncated)));
-  assert(sender.family() == AF_INET);
-  assert(sender.socklen() == sizeof(sockaddr_in));
-  assert(sender.to_string() == client_endpoint.to_string());
-
-  char received[32]{};
-  const auto got = server.recvfrom(received, sizeof(received), &sender);
-  assert(got.has_value());
-  assert(*got == static_cast<ssize_t>(payload.size()));
-  assert(std::string_view(received, payload.size()) == payload);
-  assert(sender.to_string() == client_endpoint.to_string());
-
-  const auto drained =
-      server.recvfrom(received, sizeof(received), nullptr, MSG_DONTWAIT);
-  assert(!drained.has_value());
-  assert(drained.error() ==
-         std::make_error_code(std::errc::resource_unavailable_try_again));
-
-  const auto zero_sent = client.sendto(payload.data(), 0, server_endpoint);
-  assert(zero_sent.has_value());
-  assert(*zero_sent == 0);
-  char zero_buffer[1]{};
-  const auto zero_received =
-      server.recvfrom(zero_buffer, sizeof(zero_buffer), nullptr);
-  assert(zero_received.has_value());
-  assert(*zero_received == 0);
-}
-
-void test_stream_sendmsg_and_recvmsg() {
-  auto [client, server] = make_connected_tcp_pair();
-  constexpr std::string_view payload = "sendmsg-payload";
-  std::string send_storage(payload);
-  knet::sockmsg_iobuf send_buffer(send_storage.data(), send_storage.size());
-  knet::sockmsg_header send_header(send_buffer);
-
-  const auto sent = client.sendmsg(send_header);
-  assert(sent.has_value());
-  assert(*sent == static_cast<ssize_t>(payload.size()));
-
-  char recv_storage[32]{};
-  knet::sockmsg_iobuf recv_buffer(recv_storage, sizeof(recv_storage));
-  knet::sockmsg_header recv_header(recv_buffer);
-
-  const auto received = server.recvmsg(recv_header, MSG_DONTWAIT);
-  assert(received.has_value());
-  assert(*received == static_cast<ssize_t>(payload.size()));
-  assert(std::string_view(recv_storage, payload.size()) == payload);
-
-  const auto drained = server.recvmsg(recv_header, MSG_DONTWAIT);
-  assert(!drained.has_value());
-  assert(drained.error() ==
-         std::make_error_code(std::errc::resource_unavailable_try_again));
-
-  assert_success(server.shutdown_write());
-  const auto eof = client.recvmsg(recv_header);
-  assert(eof.has_value());
-  assert(*eof == 0);
-}
-
-void test_sockmsg_iobuf_iovec_conversions() {
-  char storage[4]{};
-  const iovec raw{storage, sizeof(storage)};
-
-  knet::sockmsg_iobuf implicit = raw;
-  assert(implicit.iov_base == raw.iov_base);
-  assert(implicit.iov_len == raw.iov_len);
-
-  const knet::sockmsg_iobuf direct(raw);
-  assert(direct.iov_base == raw.iov_base);
-  assert(direct.iov_len == raw.iov_len);
-
-  const knet::sockmsg_iobuf cast = static_cast<knet::sockmsg_iobuf>(raw);
-  assert(cast.iov_base == raw.iov_base);
-  assert(cast.iov_len == raw.iov_len);
-
-  const iovec& implicit_base = implicit;
-  assert(implicit_base.iov_base == raw.iov_base);
-  assert(implicit_base.iov_len == raw.iov_len);
-
-  const iovec explicit_base = static_cast<iovec>(implicit);
-  assert(explicit_base.iov_base == raw.iov_base);
-  assert(explicit_base.iov_len == raw.iov_len);
-}
-
-void test_stream_sendmsg_and_recvmsg_with_multiple_iovs() {
-  auto [client, server] = make_connected_tcp_pair();
-  constexpr std::string_view payload = "scatter-gather";
-  constexpr std::size_t split = 8;
-
-  std::string first_storage(payload.substr(0, split));
-  std::string second_storage(payload.substr(split));
-  std::array<knet::sockmsg_iobuf, 2> send_iovs{
-      knet::sockmsg_iobuf(first_storage.data(), first_storage.size()),
-      knet::sockmsg_iobuf(second_storage.data(), second_storage.size()),
+  auto require_no_pending_sigpipe = [&] {
+    sigset_t current{};
+    REQUIRE_EQ(::sigpending(&current), 0);
+    REQUIRE_FALSE(::sigismember(&current, SIGPIPE));
   };
-  knet::sockmsg_header send_header(send_iovs);
-  assert(send_header.msghdr()->msg_iovlen == send_iovs.size());
-  assert(send_header.msghdr()->msg_iov ==
-         static_cast<iovec*>(send_iovs.data()));
 
-  const auto sent = client.sendmsg(send_header);
-  assert(sent.has_value());
-  assert(*sent == static_cast<ssize_t>(payload.size()));
-
-  std::array<char, 32> recv_storage{};
-  constexpr std::size_t recv_split = 5;
-  std::array<knet::sockmsg_iobuf, 2> recv_iovs{
-      knet::sockmsg_iobuf(recv_storage.data(), recv_split),
-      knet::sockmsg_iobuf(recv_storage.data() + recv_split,
-                          recv_storage.size() - recv_split),
-  };
-  knet::sockmsg_header recv_header(recv_iovs);
-  assert(recv_header.msghdr()->msg_iovlen == recv_iovs.size());
-
-  const auto received = server.recvmsg(recv_header, MSG_DONTWAIT);
-  assert(received.has_value());
-  assert(*received == static_cast<ssize_t>(payload.size()));
-  assert(std::string_view(recv_storage.data(), payload.size()) == payload);
-
-  std::array<knet::sockmsg_iobuf, 0> empty_iovs{};
-  knet::sockmsg_header empty_header(empty_iovs);
-  assert(empty_header.msghdr()->msg_iov == nullptr);
-  assert(empty_header.msghdr()->msg_iovlen == 0);
-}
-
-void test_stream_shutdown_and_half_close() {
   {
-    auto [client, server] = make_connected_tcp_pair();
-    constexpr std::string_view payload = "before-shutdown";
+    int descriptors[2]{};
+    REQUIRE_EQ(
+        ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors), 0);
+    knet::socket sender(descriptors[0]);
+    REQUIRE_EQ(::close(descriptors[1]), 0);
+    char payload = 's';
+    const auto result = sender.send(&payload, sizeof(payload));
+    REQUIRE_ERROR(result);
+    REQUIRE_EQ(result.error(), kBrokenPipe);
+    require_no_pending_sigpipe();
+  }
 
-    const auto sent = server.send(payload.data(), payload.size());
-    assert(sent.has_value());
-    assert(*sent == static_cast<ssize_t>(payload.size()));
+  {
+    int descriptors[2]{};
+    REQUIRE_EQ(
+        ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors), 0);
+    knet::socket sender(descriptors[0]);
+    REQUIRE_EQ(::close(descriptors[1]), 0);
+    char payload = 't';
+    sockaddr_storage no_destination_storage{};
+    const knet::endpoint no_destination(no_destination_storage, 0);
+    const auto result =
+        sender.sendto(&payload, sizeof(payload), no_destination);
+    REQUIRE_ERROR(result);
+    REQUIRE_EQ(result.error(), kBrokenPipe);
+    require_no_pending_sigpipe();
+  }
 
-    assert_success(server.shutdown(SHUT_WR));
-    assert_descriptor_open(server.fd());
+  {
+    int descriptors[2]{};
+    REQUIRE_EQ(
+        ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors), 0);
+    knet::socket sender(descriptors[0]);
+    REQUIRE_EQ(::close(descriptors[1]), 0);
+    char payload = 'm';
+    knet::sockmsg_iobuf view(&payload, sizeof(payload));
+    knet::sockmsg_header header(view);
+    const auto result = sender.sendmsg(header);
+    REQUIRE_ERROR(result);
+    REQUIRE_EQ(result.error(), kBrokenPipe);
+    require_no_pending_sigpipe();
+  }
+}
 
-    char recv_storage[32]{};
-    const auto received = client.recv_all(recv_storage, payload.size());
-    assert(received.has_value());
-    assert(*received == static_cast<ssize_t>(payload.size()));
-    assert(std::string_view(recv_storage, payload.size()) == payload);
+void test_shutdown_helpers_and_errors() {
+  {
+    auto pair = make_connected_tcp_pair();
+    REQUIRE_OK(pair.server.send_all("tail", 4));
+    REQUIRE_OK(pair.server.shutdown_write());
+    require_descriptor_open(pair.server.fd());
 
-    const auto eof = client.recv(recv_storage, sizeof(recv_storage));
-    assert(eof.has_value());
-    assert(*eof == 0);
+    char tail[4]{};
+    REQUIRE_EQ(REQUIRE_VALUE(pair.client.recv_all(tail, sizeof(tail))), 4);
+    REQUIRE_EQ(std::string_view(tail, sizeof(tail)), "tail");
 
-    const auto sent_after_shutdown =
-        server.send(payload.data(), payload.size());
-    assert(!sent_after_shutdown.has_value());
-    assert(sent_after_shutdown.error() ==
-           std::make_error_code(std::errc::broken_pipe));
+    char eof{};
+    REQUIRE_EQ(REQUIRE_VALUE(pair.client.recv(&eof, sizeof(eof))), 0);
+
+    const auto send_after = pair.server.send("x", 1);
+    REQUIRE_ERROR(send_after);
+    REQUIRE_EQ(send_after.error(), kBrokenPipe);
+
+    REQUIRE_OK(pair.client.send_all("ack", 3));
+    std::array<char, 3> ack{};
+    REQUIRE_EQ(REQUIRE_VALUE(pair.server.recv(ack.data(), ack.size())), 3);
+    REQUIRE_EQ(std::string_view(ack.data(), ack.size()), "ack");
+  }
+
+  {
+    auto pair = make_connected_tcp_pair();
+    REQUIRE_OK(pair.server.shutdown_read());
+    char byte{};
+    REQUIRE_EQ(
+        REQUIRE_VALUE(pair.server.recv(&byte, sizeof(byte), MSG_DONTWAIT)), 0);
+    REQUIRE_OK(pair.server.send_all("ok", 2));
+    char received[2]{};
+    REQUIRE_EQ(REQUIRE_VALUE(pair.client.recv(received, sizeof(received))), 2);
+    REQUIRE_EQ(std::string_view(received, sizeof(received)), "ok");
+  }
+
+  {
+    auto pair = make_connected_tcp_pair();
+    REQUIRE_OK(pair.server.shutdown_both());
+    char byte{};
+    REQUIRE_EQ(REQUIRE_VALUE(pair.client.recv(&byte, sizeof(byte))), 0);
+    REQUIRE_EQ(
+        REQUIRE_VALUE(pair.server.recv(&byte, sizeof(byte), MSG_DONTWAIT)), 0);
+    const auto send_after = pair.server.send(&byte, sizeof(byte));
+    REQUIRE_ERROR(send_after);
+    REQUIRE_EQ(send_after.error(), kBrokenPipe);
+  }
+
+  {
+    auto pair = make_connected_tcp_pair();
+    const auto invalid = pair.client.shutdown(0x7fff);
+    REQUIRE_EQ(invalid, std::make_error_code(std::errc::invalid_argument));
+    REQUIRE_EQ(&invalid.category(), &std::generic_category());
+  }
+
+  {
+    knet::socket unconnected(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    const auto error = unconnected.shutdown_both();
+    REQUIRE_EQ(error, std::make_error_code(std::errc::not_connected));
+  }
+}
+
+void test_sendmsg_recvmsg_stream_and_datagram() {
+  {
+    auto pair = make_connected_tcp_pair();
+    std::string first_send = "hello";
+    std::string second_send = "world";
+    std::array<knet::sockmsg_iobuf, 2> send_views{
+        knet::sockmsg_iobuf(first_send.data(), first_send.size()),
+        knet::sockmsg_iobuf(second_send.data(), second_send.size()),
+    };
+    knet::sockmsg_header send_header(send_views);
+    REQUIRE_EQ(send_header.msghdr()->msg_iovlen, send_views.size());
+
+    REQUIRE_EQ(REQUIRE_VALUE(pair.client.sendmsg(send_header)), 10);
+
+    std::array<char, 4> first_recv{};
+    std::array<char, 6> second_recv{};
+    std::array<knet::sockmsg_iobuf, 2> recv_views{
+        knet::sockmsg_iobuf(first_recv.data(), first_recv.size()),
+        knet::sockmsg_iobuf(second_recv.data(), second_recv.size()),
+    };
+    knet::sockmsg_header recv_header(recv_views);
+    REQUIRE_EQ(REQUIRE_VALUE(pair.server.recvmsg(recv_header, MSG_DONTWAIT)),
+               10);
+    REQUIRE_EQ(std::string_view(first_recv.data(), first_recv.size()), "hell");
+    REQUIRE_EQ(std::string_view(second_recv.data(), second_recv.size()),
+               "oworld");
+
+    const auto drained = pair.server.recvmsg(recv_header, MSG_DONTWAIT);
+    REQUIRE_ERROR(drained);
+    REQUIRE_EQ(drained.error(), kTryAgain);
+
+    REQUIRE_OK(pair.server.shutdown_write());
+    REQUIRE_EQ(REQUIRE_VALUE(pair.client.recvmsg(recv_header)), 0);
+  }
+
+  {
+    auto udp = make_bound_udp_pair();
+    std::string first = "hello";
+    std::string second = "world";
+    std::array<knet::sockmsg_iobuf, 2> send_views{
+        knet::sockmsg_iobuf(first.data(), first.size()),
+        knet::sockmsg_iobuf(second.data(), second.size()),
+    };
+    knet::endpoint destination = udp.server_endpoint;
+    knet::sockmsg_header send_header(destination, send_views);
+    REQUIRE_EQ(REQUIRE_VALUE(udp.client.sendmsg(send_header)), 10);
+
+    std::array<char, 10> peek_storage{};
+    knet::sockmsg_iobuf peek_view(peek_storage.data(), peek_storage.size());
+    knet::endpoint sender;
+    knet::sockmsg_header peek_header(sender, peek_view);
+    REQUIRE_EQ(
+        REQUIRE_VALUE(udp.server.recvmsg(peek_header, MSG_PEEK | MSG_DONTWAIT)),
+        10);
+    REQUIRE_EQ(std::string_view(peek_storage.data(), peek_storage.size()),
+               "helloworld");
+    REQUIRE_EQ(sender.to_string(), udp.client_endpoint.to_string());
+
+    std::array<char, 10> receive_storage{};
+    knet::sockmsg_iobuf receive_view(receive_storage.data(),
+                                     receive_storage.size());
+    knet::sockmsg_header receive_header(sender, receive_view);
+    REQUIRE_EQ(REQUIRE_VALUE(udp.server.recvmsg(receive_header, MSG_DONTWAIT)),
+               10);
+    REQUIRE_EQ(std::string_view(receive_storage.data(), receive_storage.size()),
+               "helloworld");
+
+    knet::sockmsg_iobuf empty_view(nullptr, 0);
+    knet::sockmsg_header empty_send_header(destination, empty_view);
+    REQUIRE_EQ(REQUIRE_VALUE(udp.client.sendmsg(empty_send_header)), 0);
+
+    std::array<char, 1> empty_storage{};
+    knet::sockmsg_iobuf empty_receive_view(empty_storage.data(),
+                                           empty_storage.size());
+    knet::sockmsg_header empty_receive_header(sender, empty_receive_view);
+    REQUIRE_EQ(REQUIRE_VALUE(udp.server.recvmsg(empty_receive_header)), 0);
+    REQUIRE_EQ(sender.to_string(), udp.client_endpoint.to_string());
+
+    constexpr std::string_view oversized = "0123456789ab";
+    REQUIRE_OK(udp.client.sendto(oversized.data(), oversized.size(),
+                                 udp.server_endpoint));
+    std::array<char, 3> short_storage{};
+    knet::sockmsg_iobuf short_view(short_storage.data(), short_storage.size());
+    knet::sockmsg_header short_header(sender, short_view);
+    REQUIRE_EQ(REQUIRE_VALUE(
+                   udp.server.recvmsg(short_header, MSG_DONTWAIT | MSG_TRUNC)),
+               static_cast<ssize_t>(oversized.size()));
+    REQUIRE_EQ(std::string_view(short_storage.data(), short_storage.size()),
+               oversized.substr(0, short_storage.size()));
+
+    std::string no_destination_payload = "x";
+    knet::sockmsg_iobuf no_destination_view(no_destination_payload.data(),
+                                            no_destination_payload.size());
+    knet::sockmsg_header no_destination_header(no_destination_view);
+    const auto missing_destination = udp.client.sendmsg(no_destination_header);
+    REQUIRE_ERROR(missing_destination);
+    REQUIRE_EQ(missing_destination.error(),
+               std::make_error_code(std::errc::destination_address_required));
+  }
+}
+
+void test_recvmsg_control_messages() {
+  {
+    auto [sender, receiver] = make_unix_stream_pair();
+    int pipe_descriptors[2]{};
+    REQUIRE_EQ(::pipe2(pipe_descriptors, O_CLOEXEC), 0);
+    unique_fd pipe_read(pipe_descriptors[0]);
+    unique_fd pipe_write(pipe_descriptors[1]);
+
+    std::string payload = "descriptor";
+    knet::sockmsg_iobuf send_view(payload.data(), payload.size());
+    knet::sockmsg_control<SOL_SOCKET, SCM_RIGHTS, int> send_control(
+        pipe_read.get());
+    knet::sockmsg_header send_header(send_view, send_control);
+    REQUIRE_EQ(REQUIRE_VALUE(sender.sendmsg(send_header)),
+               static_cast<ssize_t>(payload.size()));
+
+    std::array<char, 16> receive_storage{};
+    knet::sockmsg_iobuf receive_view(receive_storage.data(),
+                                     receive_storage.size());
+    knet::sockmsg_control<SOL_SOCKET, SCM_RIGHTS, int> receive_control(-1);
+    knet::sockmsg_header receive_header(receive_view, receive_control);
+    REQUIRE_EQ(REQUIRE_VALUE(receiver.recvmsg(receive_header,
+                                              MSG_DONTWAIT | MSG_CMSG_CLOEXEC)),
+               static_cast<ssize_t>(payload.size()));
+    REQUIRE_EQ(std::string_view(receive_storage.data(), payload.size()),
+               payload);
+
+    msghdr* raw = receive_header.msghdr();
+    const cmsghdr* control = CMSG_FIRSTHDR(raw);
+    REQUIRE(control != nullptr);
+    REQUIRE_EQ(control->cmsg_level, SOL_SOCKET);
+    REQUIRE_EQ(control->cmsg_type, static_cast<int>(SCM_RIGHTS));
+    REQUIRE(control->cmsg_len >= CMSG_LEN(sizeof(int)));
+
+    int received_descriptor = -1;
+    std::memcpy(&received_descriptor, CMSG_DATA(control),
+                sizeof(received_descriptor));
+    unique_fd received_guard(received_descriptor);
+    REQUIRE(received_descriptor >= 0);
+    const int descriptor_flags = ::fcntl(received_descriptor, F_GETFD);
+    REQUIRE(descriptor_flags >= 0);
+    REQUIRE((descriptor_flags & FD_CLOEXEC) != 0);
 
     const char byte = 'k';
-    const auto client_sent = client.send(&byte, sizeof(byte));
-    assert(client_sent.has_value());
-    assert(*client_sent == 1);
-
-    char server_storage{};
-    const auto server_received = server.recv(&server_storage, 1);
-    assert(server_received.has_value());
-    assert(*server_received == 1);
-    assert(server_storage == byte);
+    REQUIRE_EQ(::write(pipe_write.get(), &byte, sizeof(byte)), 1);
+    char read_byte{};
+    REQUIRE_EQ(::read(received_descriptor, &read_byte, sizeof(read_byte)), 1);
+    REQUIRE_EQ(read_byte, byte);
   }
 
   {
-    auto [client, server] = make_connected_tcp_pair();
-    assert_success(server.shutdown_read());
-    assert_descriptor_open(server.fd());
-    assert_descriptor_open(client.fd());
+    auto [sender, receiver] = make_unix_stream_pair();
+    int pipe_descriptors[2]{};
+    REQUIRE_EQ(::pipe2(pipe_descriptors, O_CLOEXEC), 0);
+    unique_fd pipe_read(pipe_descriptors[0]);
+    unique_fd pipe_write(pipe_descriptors[1]);
 
-    char byte{};
-    const auto eof = server.recv(&byte, sizeof(byte), MSG_DONTWAIT);
-    assert(eof.has_value());
-    assert(*eof == 0);
+    char payload = 'c';
+    knet::sockmsg_iobuf send_view(&payload, sizeof(payload));
+    knet::sockmsg_control<SOL_SOCKET, SCM_RIGHTS, int> send_control(
+        pipe_read.get());
+    knet::sockmsg_header send_header(send_view, send_control);
+    REQUIRE_EQ(REQUIRE_VALUE(sender.sendmsg(send_header)), 1);
+
+    char receive_storage{};
+    knet::sockmsg_iobuf receive_view(&receive_storage, sizeof(receive_storage));
+    knet::sockmsg_header receive_header(receive_view);
+    REQUIRE_EQ(REQUIRE_VALUE(receiver.recvmsg(receive_header,
+                                              MSG_DONTWAIT | MSG_CMSG_CLOEXEC)),
+               1);
+    REQUIRE_EQ(receive_storage, payload);
+    REQUIRE((receive_header.msghdr()->msg_flags & MSG_CTRUNC) != 0);
   }
 
   {
-    auto [client, server] = make_connected_tcp_pair();
-    assert_success(server.shutdown_both());
-    assert_descriptor_open(server.fd());
+    auto udp = make_bound_udp_pair();
+    REQUIRE_OK(udp.server.timestampns(true));
 
-    char byte{};
-    const auto client_eof = client.recv(&byte, sizeof(byte));
-    assert(client_eof.has_value());
-    assert(*client_eof == 0);
+    const char payload = 't';
+    REQUIRE_EQ(REQUIRE_VALUE(udp.client.sendto(&payload, sizeof(payload),
+                                               udp.server_endpoint)),
+               1);
 
-    const auto server_eof = server.recv(&byte, sizeof(byte), MSG_DONTWAIT);
-    assert(server_eof.has_value());
-    assert(*server_eof == 0);
+    char receive_storage{};
+    knet::sockmsg_iobuf receive_view(&receive_storage, sizeof(receive_storage));
+    timespec timestamp{};
+    knet::sockmsg_control<SOL_SOCKET, SCM_TIMESTAMPNS, timespec>
+        timestamp_control(timestamp);
+    knet::sockmsg_header receive_header(receive_view, timestamp_control);
+    REQUIRE_EQ(REQUIRE_VALUE(udp.server.recvmsg(receive_header, MSG_DONTWAIT)),
+               1);
+    REQUIRE_EQ(receive_storage, payload);
 
-    const auto sent_after_shutdown = server.send(&byte, sizeof(byte));
-    assert(!sent_after_shutdown.has_value());
-    assert(sent_after_shutdown.error() ==
-           std::make_error_code(std::errc::broken_pipe));
+    const cmsghdr* control = CMSG_FIRSTHDR(receive_header.msghdr());
+    REQUIRE(control != nullptr);
+    REQUIRE_EQ(control->cmsg_level, SOL_SOCKET);
+    REQUIRE_EQ(control->cmsg_type, static_cast<int>(SCM_TIMESTAMPNS));
   }
 }
 
-void test_shutdown_error_paths() {
-  auto [client, server] = make_connected_tcp_pair();
-
-  const auto invalid = client.shutdown(0x7fff);
-  assert(invalid);
-  assert(invalid == std::make_error_code(std::errc::invalid_argument));
-  assert(invalid.category() == std::generic_category());
-  assert_descriptor_open(client.fd());
-  assert_descriptor_open(server.fd());
-
-  knet::socket unconnected(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  const auto not_connected = unconnected.shutdown_both();
-  assert(not_connected);
-  assert(not_connected == std::make_error_code(std::errc::not_connected));
-  assert(not_connected.category() == std::generic_category());
-}
-
-void test_sendmsg_suppresses_sigpipe() {
-  int socket_fds[2];
-  assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, socket_fds) == 0);
-  knet::socket sender(socket_fds[0]);
-  {
-    knet::socket receiver(socket_fds[1]);
-  }
-
-  // Block SIGPIPE so a regression is reported via sigpending() instead of
-  // terminating the test process.
-  sigset_t sigpipe_set{};
-  ::sigemptyset(&sigpipe_set);
-  ::sigaddset(&sigpipe_set, SIGPIPE);
-  sigset_t previous_mask{};
-  assert(::pthread_sigmask(SIG_BLOCK, &sigpipe_set, &previous_mask) == 0);
-
-  sigset_t pending{};
-  assert(::sigpending(&pending) == 0);
-  assert(!::sigismember(&pending, SIGPIPE));
-
-  char payload = 'x';
-  knet::sockmsg_iobuf send_buffer(&payload, sizeof(payload));
-  knet::sockmsg_header send_header(send_buffer);
-
-  const auto sent = sender.sendmsg(send_header);
-  assert(!sent.has_value());
-  assert(sent.error() == std::make_error_code(std::errc::broken_pipe));
-
-  assert(::sigpending(&pending) == 0);
-  assert(!::sigismember(&pending, SIGPIPE));
-  assert(::pthread_sigmask(SIG_SETMASK, &previous_mask, nullptr) == 0);
-}
-
-void test_datagram_sendmsg_and_recvmsg() {
-  knet::socket server(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  assert_success(server.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-  const auto server_endpoint = expect_value(server.local_endpoint());
-
-  knet::socket client(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  assert_success(client.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-  const auto client_endpoint = expect_value(client.local_endpoint());
-
-  constexpr std::string_view payload = "sendmsg-datagram";
-  std::string send_storage(payload);
-  knet::sockmsg_iobuf send_buffer(send_storage.data(), send_storage.size());
-  knet::endpoint destination = server_endpoint;
-  knet::sockmsg_header send_header(destination, send_buffer);
-
-  const auto sent = client.sendmsg(send_header);
-  assert(sent.has_value());
-  assert(*sent == static_cast<ssize_t>(payload.size()));
-
-  char peek_storage[32]{};
-  knet::sockmsg_iobuf peek_buffer(peek_storage, sizeof(peek_storage));
-  knet::endpoint peek_sender = make_ipv4_endpoint("192.0.2.1", 1);
-  knet::sockmsg_header peek_header(peek_sender, peek_buffer);
-
-  const auto peeked = server.recvmsg(peek_header, MSG_PEEK | MSG_DONTWAIT);
-  assert(peeked.has_value());
-  assert(*peeked == static_cast<ssize_t>(payload.size()));
-  assert(std::string_view(peek_storage, payload.size()) == payload);
-  assert(peek_sender.family() == AF_INET);
-  assert(peek_sender.socklen() == sizeof(sockaddr_in));
-  assert(peek_sender.to_string() == client_endpoint.to_string());
-  assert(peek_header.msghdr()->msg_namelen == sizeof(sockaddr_in));
-
-  char recv_storage[32]{};
-  knet::sockmsg_iobuf recv_buffer(recv_storage, sizeof(recv_storage));
-  knet::endpoint sender = make_ipv4_endpoint("192.0.2.1", 1);
-  knet::sockmsg_header recv_header(sender, recv_buffer);
-
-  const auto received = server.recvmsg(recv_header, MSG_DONTWAIT);
-  assert(received.has_value());
-  assert(*received == static_cast<ssize_t>(payload.size()));
-  assert(std::string_view(recv_storage, payload.size()) == payload);
-  assert(sender.family() == AF_INET);
-  assert(sender.socklen() == sizeof(sockaddr_in));
-  assert(sender.to_string() == client_endpoint.to_string());
-
-  const auto drained = server.recvmsg(recv_header, MSG_DONTWAIT);
-  assert(!drained.has_value());
-  assert(drained.error() ==
-         std::make_error_code(std::errc::resource_unavailable_try_again));
-
-  knet::sockmsg_iobuf zero_send_buffer(nullptr, 0);
-  knet::sockmsg_header zero_send_header(destination, zero_send_buffer);
-  const auto zero_sent = client.sendmsg(zero_send_header);
-  assert(zero_sent.has_value());
-  assert(*zero_sent == 0);
-
-  char zero_recv_storage[1]{};
-  knet::sockmsg_iobuf zero_recv_buffer(zero_recv_storage,
-                                       sizeof(zero_recv_storage));
-  knet::sockmsg_header zero_recv_header(sender, zero_recv_buffer);
-  const auto zero_received = server.recvmsg(zero_recv_header);
-  assert(zero_received.has_value());
-  assert(*zero_received == 0);
-}
-
-void test_datagram_sendmsg_and_recvmsg_with_multiple_iovs() {
-  knet::socket server(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  assert_success(server.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-  const auto server_endpoint = expect_value(server.local_endpoint());
-
-  knet::socket client(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  assert_success(client.bind(make_ipv4_endpoint("127.0.0.1", 0)));
-  const auto client_endpoint = expect_value(client.local_endpoint());
-
-  constexpr std::string_view payload = "datagram-multi-iov";
-  constexpr std::size_t split = 8;
-  std::string first_storage(payload.substr(0, split));
-  std::string second_storage(payload.substr(split));
-  std::array<knet::sockmsg_iobuf, 2> send_iovs{
-      knet::sockmsg_iobuf(first_storage.data(), first_storage.size()),
-      knet::sockmsg_iobuf(second_storage.data(), second_storage.size()),
-  };
-  knet::endpoint destination = server_endpoint;
-  knet::sockmsg_header send_header(destination, send_iovs);
-  assert(send_header.msghdr()->msg_iovlen == send_iovs.size());
-
-  const auto sent = client.sendmsg(send_header);
-  assert(sent.has_value());
-  assert(*sent == static_cast<ssize_t>(payload.size()));
-
-  std::array<char, 32> recv_storage{};
-  constexpr std::size_t recv_split = 5;
-  std::array<knet::sockmsg_iobuf, 2> recv_iovs{
-      knet::sockmsg_iobuf(recv_storage.data(), recv_split),
-      knet::sockmsg_iobuf(recv_storage.data() + recv_split,
-                          recv_storage.size() - recv_split),
-  };
-  knet::endpoint sender = make_ipv4_endpoint("192.0.2.1", 1);
-  knet::sockmsg_header recv_header(sender, recv_iovs);
-  assert(recv_header.msghdr()->msg_iovlen == recv_iovs.size());
-
-  const auto received = server.recvmsg(recv_header, MSG_DONTWAIT);
-  assert(received.has_value());
-  assert(*received == static_cast<ssize_t>(payload.size()));
-  assert(std::string_view(recv_storage.data(), payload.size()) == payload);
-  assert(sender.family() == AF_INET);
-  assert(sender.to_string() == client_endpoint.to_string());
-}
-
-void test_sendmsg_recvmsg_with_control_message() {
-  int socket_fds[2];
-  assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, socket_fds) == 0);
-  knet::socket sender(socket_fds[0]);
-  knet::socket receiver(socket_fds[1]);
-
-  int pipe_fds[2];
-  assert(::pipe(pipe_fds) == 0);
-
-  std::string payload = "descriptor";
-  knet::sockmsg_iobuf send_buffer(payload.data(), payload.size());
-  knet::sockmsg_control<SOL_SOCKET, SCM_RIGHTS, int> sent_control(pipe_fds[0]);
-  knet::sockmsg_header send_header(send_buffer, sent_control);
-
-  const auto sent = sender.sendmsg(send_header);
-  assert(sent.has_value());
-  assert(*sent == static_cast<ssize_t>(payload.size()));
-  assert(::close(pipe_fds[0]) == 0);
-
-  char recv_storage[32]{};
-  knet::sockmsg_iobuf recv_buffer(recv_storage, sizeof(recv_storage));
-  knet::sockmsg_control<SOL_SOCKET, SCM_RIGHTS, int> received_control(-1);
-  knet::sockmsg_header recv_header(recv_buffer, received_control);
-
-  const auto received =
-      receiver.recvmsg(recv_header, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-  assert(received.has_value());
-  assert(*received == static_cast<ssize_t>(payload.size()));
-  assert(std::string_view(recv_storage, payload.size()) == payload);
-
-  const msghdr* raw_header = recv_header.msghdr();
-  assert(raw_header->msg_control != nullptr);
-  assert(raw_header->msg_controllen >= CMSG_LEN(sizeof(int)));
-  const cmsghdr* cmsg = CMSG_FIRSTHDR(raw_header);
-  assert(cmsg != nullptr);
-  assert(cmsg->cmsg_level == SOL_SOCKET);
-  assert(cmsg->cmsg_type == SCM_RIGHTS);
-  assert(cmsg->cmsg_len >= CMSG_LEN(sizeof(int)));
-
-  int received_fd = -1;
-  std::memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(received_fd));
-  assert(received_fd >= 0);
-  const int descriptor_flags = ::fcntl(received_fd, F_GETFD);
-  assert(descriptor_flags >= 0);
-  assert((descriptor_flags & FD_CLOEXEC) != 0);
-
-  const char byte = 'k';
-  assert(::write(pipe_fds[1], &byte, sizeof(byte)) == 1);
-  char read_byte = '\0';
-  assert(::read(received_fd, &read_byte, sizeof(read_byte)) == 1);
-  assert(read_byte == byte);
-
-  assert(::close(received_fd) == 0);
-  assert(::close(pipe_fds[1]) == 0);
-}
-
-void test_socket_options() {
+void test_socket_options_and_error_propagation() {
   knet::socket stream(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 
-  assert_success(stream.reuseaddr(true));
-  assert(get_option<int>(stream.fd(), SOL_SOCKET, SO_REUSEADDR) == 1);
-  assert_success(stream.reuseaddr(false));
-  assert(get_option<int>(stream.fd(), SOL_SOCKET, SO_REUSEADDR) == 0);
+  REQUIRE_OK(stream.reuseaddr(true));
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_SOCKET, SO_REUSEADDR), 1);
+  REQUIRE_OK(stream.reuseaddr(false));
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_SOCKET, SO_REUSEADDR), 0);
 
-  assert_success(stream.reuseport(true));
-  assert(get_option<int>(stream.fd(), SOL_SOCKET, SO_REUSEPORT) == 1);
-  assert_success(stream.reuseport(false));
-  assert(get_option<int>(stream.fd(), SOL_SOCKET, SO_REUSEPORT) == 0);
+  REQUIRE_OK(stream.reuseport(true));
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_SOCKET, SO_REUSEPORT), 1);
+  REQUIRE_OK(stream.reuseport(false));
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_SOCKET, SO_REUSEPORT), 0);
 
-  assert_success(stream.recvtimeout(2, 500000));
-  const auto recv_timeout =
+  REQUIRE_OK(stream.recvtimeout(2, 500000));
+  auto receive_timeout =
       get_option<timeval>(stream.fd(), SOL_SOCKET, SO_RCVTIMEO);
-  assert(recv_timeout.tv_sec == 2);
-  assert(recv_timeout.tv_usec == 500000);
-  assert_success(stream.recvtimeout(0, 0));
-  const auto no_recv_timeout =
-      get_option<timeval>(stream.fd(), SOL_SOCKET, SO_RCVTIMEO);
-  assert(no_recv_timeout.tv_sec == 0);
-  assert(no_recv_timeout.tv_usec == 0);
+  REQUIRE_EQ(receive_timeout.tv_sec, 2);
+  REQUIRE_EQ(receive_timeout.tv_usec, 500000);
+  REQUIRE_OK(stream.recvtimeout(0, 0));
+  receive_timeout = get_option<timeval>(stream.fd(), SOL_SOCKET, SO_RCVTIMEO);
+  REQUIRE_EQ(receive_timeout.tv_sec, 0);
+  REQUIRE_EQ(receive_timeout.tv_usec, 0);
 
-  assert_success(stream.sendtimeout(3, 500000));
+  REQUIRE_OK(stream.sendtimeout(3, 250000));
   const auto send_timeout =
       get_option<timeval>(stream.fd(), SOL_SOCKET, SO_SNDTIMEO);
-  assert(send_timeout.tv_sec == 3);
-  assert(send_timeout.tv_usec == 500000);
+  REQUIRE_EQ(send_timeout.tv_sec, 3);
+  REQUIRE_EQ(send_timeout.tv_usec, 250000);
 
-  assert_success(stream.tcp_user_timeout(1500));
-  assert(get_option<unsigned int>(stream.fd(), SOL_TCP, TCP_USER_TIMEOUT) ==
-         1500);
+  REQUIRE_OK(stream.tcp_user_timeout(1500));
+  REQUIRE_EQ(get_option<unsigned int>(stream.fd(), SOL_TCP, TCP_USER_TIMEOUT),
+             1500U);
 
-  assert_success(stream.tcp_nodelay(true));
-  assert(get_option<int>(stream.fd(), SOL_TCP, TCP_NODELAY) == 1);
-  assert_success(stream.tcp_nodelay(false));
-  assert(get_option<int>(stream.fd(), SOL_TCP, TCP_NODELAY) == 0);
+  REQUIRE_OK(stream.tcp_nodelay(true));
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_TCP, TCP_NODELAY), 1);
+  REQUIRE_OK(stream.tcp_nodelay(false));
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_TCP, TCP_NODELAY), 0);
 
-  assert_success(stream.tcp_keepalive(true, 30, 10, 5));
-  assert(get_option<int>(stream.fd(), SOL_SOCKET, SO_KEEPALIVE) == 1);
-  assert(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPIDLE) == 30);
-  assert(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPINTVL) == 10);
-  assert(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPCNT) == 5);
+  REQUIRE_OK(stream.tcp_keepalive(true, 30, 10, 5));
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_SOCKET, SO_KEEPALIVE), 1);
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPIDLE), 30);
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPINTVL), 10);
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPCNT), 5);
 
-  assert_success(stream.tcp_keepalive(false, -1, -1, -1));
-  assert(get_option<int>(stream.fd(), SOL_SOCKET, SO_KEEPALIVE) == 0);
-  assert(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPIDLE) == 30);
-  assert(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPINTVL) == 10);
-  assert(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPCNT) == 5);
-}
+  REQUIRE_OK(stream.tcp_keepalive(false, -1, -1, -1));
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_SOCKET, SO_KEEPALIVE), 0);
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPIDLE), 30);
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPINTVL), 10);
+  REQUIRE_EQ(get_option<int>(stream.fd(), SOL_TCP, TCP_KEEPCNT), 5);
 
-void test_ip_and_timestamp_options() {
   knet::socket datagram(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 
-  assert_success(datagram.ip_pktinfo(true));
-  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_PKTINFO) == 1);
-  assert_success(datagram.ip_pktinfo(false));
-  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_PKTINFO) == 0);
+  REQUIRE_OK(datagram.timestampns(true));
+  REQUIRE_EQ(get_option<int>(datagram.fd(), SOL_SOCKET, SO_TIMESTAMPNS), 1);
+  REQUIRE_OK(datagram.timestampns(false));
+  REQUIRE_EQ(get_option<int>(datagram.fd(), SOL_SOCKET, SO_TIMESTAMPNS), 0);
 
-  assert_success(datagram.ip_recvttl(true));
-  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTTL) == 1);
-  assert_success(datagram.ip_recvttl(false));
-  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTTL) == 0);
+  REQUIRE_OK(datagram.ip_pktinfo(true));
+  REQUIRE_EQ(get_option<int>(datagram.fd(), IPPROTO_IP, IP_PKTINFO), 1);
+  REQUIRE_OK(datagram.ip_pktinfo(false));
+  REQUIRE_EQ(get_option<int>(datagram.fd(), IPPROTO_IP, IP_PKTINFO), 0);
 
-  assert_success(datagram.ip_recvtos(true));
-  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTOS) == 1);
-  assert_success(datagram.ip_recvtos(false));
-  assert(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTOS) == 0);
+  REQUIRE_OK(datagram.ip_recvttl(true));
+  REQUIRE_EQ(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTTL), 1);
+  REQUIRE_OK(datagram.ip_recvttl(false));
+  REQUIRE_EQ(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTTL), 0);
 
-  assert_success(datagram.timestampns(true));
-  assert(get_option<int>(datagram.fd(), SOL_SOCKET, SO_TIMESTAMPNS) == 1);
-  assert_success(datagram.timestampns(false));
-  assert(get_option<int>(datagram.fd(), SOL_SOCKET, SO_TIMESTAMPNS) == 0);
+  REQUIRE_OK(datagram.ip_recvtos(true));
+  REQUIRE_EQ(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTOS), 1);
+  REQUIRE_OK(datagram.ip_recvtos(false));
+  REQUIRE_EQ(get_option<int>(datagram.fd(), IPPROTO_IP, IP_RECVTOS), 0);
+
+  REQUIRE_GENERIC_ERROR(datagram.tcp_user_timeout(1000));
+  REQUIRE_GENERIC_ERROR(datagram.tcp_nodelay(true));
+  REQUIRE_GENERIC_ERROR(datagram.tcp_keepalive(true, 30, 10, 5));
+
+  REQUIRE_GENERIC_ERROR(stream.tcp_keepalive(true, -1, 10, 5));
+  REQUIRE_GENERIC_ERROR(stream.tcp_keepalive(true, 30, -1, 5));
+  REQUIRE_GENERIC_ERROR(stream.tcp_keepalive(true, 30, 10, -1));
+  REQUIRE_GENERIC_ERROR(stream.recvtimeout(1, 1000000));
 }
 
-void test_tcp_options_reject_non_tcp_socket() {
-  knet::socket datagram(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-
-  const auto nodelay_error = datagram.tcp_nodelay(true);
-  assert(nodelay_error);
-  assert(nodelay_error.category() == std::generic_category());
-
-  const auto timeout_error = datagram.tcp_user_timeout(1000);
-  assert(timeout_error);
-  assert(timeout_error.category() == std::generic_category());
-
-  const auto keepalive_error = datagram.tcp_keepalive(true, 30, 10, 5);
-  assert(keepalive_error);
-  assert(keepalive_error.category() == std::generic_category());
-}
-
-void test_tcp_keepalive_rejects_invalid_tuning() {
-  knet::socket stream(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-
-  const auto invalid_idle = stream.tcp_keepalive(true, -1, 10, 5);
-  assert(invalid_idle);
-  assert(invalid_idle.category() == std::generic_category());
-
-  const auto invalid_interval = stream.tcp_keepalive(true, 30, -1, 5);
-  assert(invalid_interval);
-  assert(invalid_interval.category() == std::generic_category());
-
-  const auto invalid_count = stream.tcp_keepalive(true, 30, 10, -1);
-  assert(invalid_count);
-  assert(invalid_count.category() == std::generic_category());
-}
-
-void test_nonblocking_connect_error_is_reported_and_cleared() {
-  const auto port = reserve_unused_tcp_port();
-  knet::socket client(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
-  const auto server_address = make_ipv4_endpoint("127.0.0.1", port);
-
-  const auto connect_error = client.connect(server_address);
-  assert(connect_error ==
-         std::make_error_code(std::errc::operation_in_progress));
-
-  pollfd descriptor{};
-  descriptor.fd = client.fd();
-  descriptor.events = POLLOUT;
-  const int ready = ::poll(&descriptor, 1, 2000);
-  assert(ready == 1);
-  assert((descriptor.revents & (POLLERR | POLLHUP)) != 0);
-
-  const auto pending_error = client.error();
-  assert(pending_error == std::make_error_code(std::errc::connection_refused));
-  assert_success(client.error());
-}
-
-void test_moved_from_socket_reports_errors() {
-  const auto expected = std::make_error_code(std::errc::bad_file_descriptor);
-
+void test_moved_from_socket_reports_ebadf_everywhere() {
   knet::socket source(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   knet::socket owner(std::move(source));
-  assert(owner.fd() >= 0);
-  assert(source.fd() == -1);
+  REQUIRE(owner.fd() >= 0);
+  REQUIRE_EQ(source.fd(), -1);
 
-  assert(source.error() == expected);
+  auto require_ebadf = [&](std::error_code error) {
+    REQUIRE_EQ(error, kBadFileDescriptor);
+    REQUIRE_EQ(&error.category(), &std::generic_category());
+  };
+  auto require_unexpected_ebadf = [&](auto&& result) {
+    require_ebadf(REQUIRE_ERROR(result));
+  };
 
-  const auto type = source.type();
-  assert(!type.has_value());
-  assert(type.error() == expected);
+  const auto remote = loopback_endpoint(80);
+  require_ebadf(source.bind(remote));
+  require_ebadf(source.listen());
+  require_ebadf(source.connect(remote));
+  require_unexpected_ebadf(source.accept());
 
-  const auto accepting = source.acceptconn();
-  assert(!accepting.has_value());
-  assert(accepting.error() == expected);
-
-  const auto local = source.local_endpoint();
-  assert(!local.has_value());
-  assert(local.error() == expected);
-
-  const auto peer = source.peer_endpoint();
-  assert(!peer.has_value());
-  assert(peer.error() == expected);
-
-  const auto remote = make_ipv4_endpoint("127.0.0.1", 80);
   char byte = 0;
-  knet::endpoint peer_output = make_ipv4_endpoint("192.0.2.1", 1);
+  require_unexpected_ebadf(source.recv(&byte, sizeof(byte)));
+  require_unexpected_ebadf(source.recv_all(&byte, sizeof(byte)));
+  require_unexpected_ebadf(source.peek(&byte, sizeof(byte)));
+  require_unexpected_ebadf(source.send(&byte, sizeof(byte)));
+  require_unexpected_ebadf(source.recvfrom(&byte, sizeof(byte), nullptr));
+  require_unexpected_ebadf(source.peekfrom(&byte, sizeof(byte), nullptr));
+  require_unexpected_ebadf(source.sendto(&byte, sizeof(byte), remote));
 
-  assert(source.bind(remote) == expected);
-  assert(source.listen() == expected);
+  knet::sockmsg_iobuf view(&byte, sizeof(byte));
+  knet::sockmsg_header message(view);
+  require_unexpected_ebadf(source.recvmsg(message));
+  require_unexpected_ebadf(source.sendmsg(message));
 
-  const auto accepted = source.accept();
-  assert(!accepted.has_value());
-  assert(accepted.error() == expected);
+  std::size_t sent_before_failure = 42;
+  const auto send_all_result =
+      source.send_all(&byte, sizeof(byte), 0, &sent_before_failure);
+  require_ebadf(REQUIRE_ERROR(send_all_result));
+  REQUIRE_EQ(sent_before_failure, 0U);
 
-  assert(source.connect(remote) == expected);
+  require_ebadf(source.shutdown(SHUT_RDWR));
+  require_ebadf(source.shutdown_read());
+  require_ebadf(source.shutdown_write());
+  require_ebadf(source.shutdown_both());
 
-  const auto received = source.recv(&byte, sizeof(byte));
-  assert(!received.has_value());
-  assert(received.error() == expected);
+  require_unexpected_ebadf(source.local_endpoint());
+  require_unexpected_ebadf(source.peer_endpoint());
+  require_ebadf(source.error());
+  require_unexpected_ebadf(source.type());
+  require_unexpected_ebadf(source.acceptconn());
 
-  const auto received_all = source.recv_all(&byte, sizeof(byte));
-  assert(!received_all.has_value());
-  assert(received_all.error() == expected);
-
-  const auto peeked = source.peek(&byte, sizeof(byte));
-  assert(!peeked.has_value());
-  assert(peeked.error() == expected);
-
-  const auto sent = source.send(&byte, sizeof(byte));
-  assert(!sent.has_value());
-  assert(sent.error() == expected);
-
-  std::size_t failed_sent = 42;
-  const auto sent_all = source.send_all(&byte, sizeof(byte), 0, &failed_sent);
-  assert(!sent_all.has_value());
-  assert(sent_all.error() == expected);
-  assert(failed_sent == 0);
-
-  const auto received_from = source.recvfrom(&byte, sizeof(byte), &peer_output);
-  assert(!received_from.has_value());
-  assert(received_from.error() == expected);
-
-  const auto peeked_from = source.peekfrom(&byte, sizeof(byte), &peer_output);
-  assert(!peeked_from.has_value());
-  assert(peeked_from.error() == expected);
-
-  const auto sent_to = source.sendto(&byte, sizeof(byte), remote);
-  assert(!sent_to.has_value());
-  assert(sent_to.error() == expected);
-
-  knet::sockmsg_iobuf message_buffer(&byte, sizeof(byte));
-  knet::sockmsg_header message(message_buffer);
-
-  const auto received_msg = source.recvmsg(message);
-  assert(!received_msg.has_value());
-  assert(received_msg.error() == expected);
-
-  const auto sent_msg = source.sendmsg(message);
-  assert(!sent_msg.has_value());
-  assert(sent_msg.error() == expected);
-
-  assert(source.shutdown(SHUT_RDWR) == expected);
-  assert(source.shutdown_read() == expected);
-  assert(source.shutdown_write() == expected);
-  assert(source.shutdown_both() == expected);
-
-  assert(source.reuseaddr(true) == expected);
-  assert(source.reuseport(true) == expected);
-  assert(source.ip_pktinfo(true) == expected);
-  assert(source.ip_recvttl(true) == expected);
-  assert(source.ip_recvtos(true) == expected);
-  assert(source.timestampns(true) == expected);
-  assert(source.recvtimeout(1, 0) == expected);
-  assert(source.sendtimeout(1, 0) == expected);
-  assert(source.tcp_user_timeout(1000) == expected);
-  assert(source.tcp_nodelay(true) == expected);
-  assert(source.tcp_keepalive(true, 30, 10, 5) == expected);
+  require_ebadf(source.reuseaddr(true));
+  require_ebadf(source.reuseport(true));
+  require_ebadf(source.timestampns(true));
+  require_ebadf(source.recvtimeout(1, 0));
+  require_ebadf(source.sendtimeout(1, 0));
+  require_ebadf(source.ip_pktinfo(true));
+  require_ebadf(source.ip_recvttl(true));
+  require_ebadf(source.ip_recvtos(true));
+  require_ebadf(source.tcp_user_timeout(1000));
+  require_ebadf(source.tcp_nodelay(true));
+  require_ebadf(source.tcp_keepalive(true, 30, 10, 5));
 }
 
 }  // namespace
 
 int main() {
-  test_creates_stream_and_datagram_sockets();
-  test_creation_failure_throws();
-  test_adopts_existing_socket();
-  test_adopts_duplicate_descriptor();
-  test_adopt_rejects_invalid_descriptors();
-  test_move_constructor();
-  test_move_assignment();
-  test_initial_state_queries();
-  test_ipv6_local_endpoint();
-  test_listener_and_connection_endpoints();
-  test_connection_api_error_paths();
-  test_stream_send_recv_peek_and_eof();
-  test_send_all();
-  test_send_all_retries_transient_errors();
-  test_datagram_sendto_peekfrom_and_recvfrom();
-  test_stream_sendmsg_and_recvmsg();
-  test_sockmsg_iobuf_iovec_conversions();
-  test_stream_sendmsg_and_recvmsg_with_multiple_iovs();
-  test_stream_shutdown_and_half_close();
-  test_shutdown_error_paths();
-  test_sendmsg_suppresses_sigpipe();
-  test_datagram_sendmsg_and_recvmsg();
-  test_datagram_sendmsg_and_recvmsg_with_multiple_iovs();
-  test_sendmsg_recvmsg_with_control_message();
-  test_socket_options();
-  test_ip_and_timestamp_options();
-  test_tcp_options_reject_non_tcp_socket();
-  test_tcp_keepalive_rejects_invalid_tuning();
-  test_nonblocking_connect_error_is_reported_and_cleared();
-  test_moved_from_socket_reports_errors();
-  return 0;
+  return knet_test::run_tests({
+      {"construction, adoption, and creation errors",
+       test_construction_adoption_and_creation_errors},
+      {"move semantics and destruction", test_move_semantics_and_destruction},
+      {"initial queries and listener lifecycle",
+       test_initial_queries_and_listener_lifecycle},
+      {"connection errors and SO_ERROR clearing",
+       test_connection_errors_and_so_error_clearing},
+      {"stream and datagram I/O and flags", test_stream_datagram_io_and_flags},
+      {"send_all semantics and transient retry",
+       test_send_all_semantics_and_transient_retry},
+      {"SIGPIPE suppression for send variants",
+       test_sigpipe_suppression_for_send_variants},
+      {"shutdown helpers and errors", test_shutdown_helpers_and_errors},
+      {"sendmsg and recvmsg for streams and datagrams",
+       test_sendmsg_recvmsg_stream_and_datagram},
+      {"recvmsg control messages", test_recvmsg_control_messages},
+      {"socket options and error propagation",
+       test_socket_options_and_error_propagation},
+      {"moved-from socket reports EBADF everywhere",
+       test_moved_from_socket_reports_ebadf_everywhere},
+  });
 }

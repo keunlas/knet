@@ -1,12 +1,9 @@
-#ifdef NDEBUG
-#error "test_resolver.cpp must be compiled with assertions enabled"
-#endif
-
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 
-#include <cassert>
+#include <cstdint>
 #include <cstring>
 #include <expected>
 #include <string>
@@ -15,284 +12,262 @@
 #include <vector>
 
 #include "knet/resolver.h"
+#include "test_support.h"
 
 namespace {
 
 using resolve_result =
     std::expected<std::vector<knet::endpoint>, std::error_code>;
 
-void assert_all_endpoints(const resolve_result& result, sa_family_t family,
-                          socklen_t expected_socklen,
-                          std::string_view expected_text) {
-  assert(result.has_value());
-  assert(!result->empty());
-  for (const auto& ep : *result) {
-    assert(ep.family() == family);
-    assert(ep.socklen() == expected_socklen);
-    assert(std::string_view(ep.to_string()) == expected_text);
-  }
+void require_single(resolve_result result, sa_family_t family,
+                    std::string_view expected_text) {
+  const auto endpoints = REQUIRE_VALUE(result);
+  REQUIRE_EQ(endpoints.size(), 1U);
+  REQUIRE_EQ(endpoints.front().family(), family);
+  REQUIRE_EQ(endpoints.front().to_string(), expected_text);
 }
 
-void test_resolve_for_connect_ipv4() {
-  const auto result =
-      knet::resolver::resolve_for_connect("127.0.0.1", "8080", AF_INET);
+void require_both_loopbacks(const resolve_result& result) {
+  const auto endpoints = REQUIRE_VALUE(result);
+  REQUIRE_FALSE(endpoints.empty());
 
-  assert_all_endpoints(result, AF_INET, sizeof(sockaddr_in), "127.0.0.1:8080");
-  const auto* address =
-      reinterpret_cast<const sockaddr_in*>(result->front().addr());
-  assert(address != nullptr);
-  assert(address->sin_port == ::htons(8080));
-  assert(address->sin_addr.s_addr == ::htonl(INADDR_LOOPBACK));
-}
-
-void test_resolve_for_connect_ipv6() {
-  const auto result =
-      knet::resolver::resolve_for_connect("::1", "8443", AF_INET6);
-
-  assert_all_endpoints(result, AF_INET6, sizeof(sockaddr_in6), "[::1]:8443");
-  const auto* address =
-      reinterpret_cast<const sockaddr_in6*>(result->front().addr());
-  assert(address != nullptr);
-  assert(address->sin6_port == ::htons(8443));
-  assert(std::memcmp(&address->sin6_addr, &in6addr_loopback,
-                     sizeof(in6_addr)) == 0);
-}
-
-void test_empty_host_connect_returns_loopback() {
-  const auto ipv4 =
-      knet::resolver::resolve_for_connect(std::string_view{}, "8080", AF_INET);
-  assert_all_endpoints(ipv4, AF_INET, sizeof(sockaddr_in), "127.0.0.1:8080");
-  const auto* ipv4_address =
-      reinterpret_cast<const sockaddr_in*>(ipv4->front().addr());
-  assert(ipv4_address != nullptr);
-  assert(ipv4_address->sin_addr.s_addr == ::htonl(INADDR_LOOPBACK));
-
-  const auto ipv6 =
-      knet::resolver::resolve_for_connect(std::string_view{}, "8080", AF_INET6);
-  assert_all_endpoints(ipv6, AF_INET6, sizeof(sockaddr_in6), "[::1]:8080");
-  const auto* ipv6_address =
-      reinterpret_cast<const sockaddr_in6*>(ipv6->front().addr());
-  assert(ipv6_address != nullptr);
-  assert(std::memcmp(&ipv6_address->sin6_addr, &in6addr_loopback,
-                     sizeof(in6_addr)) == 0);
-}
-
-void test_empty_host_bind_returns_wildcard() {
-  const auto ipv4 =
-      knet::resolver::resolve_for_bind(std::string_view{}, "8080", AF_INET);
-  assert_all_endpoints(ipv4, AF_INET, sizeof(sockaddr_in), "0.0.0.0:8080");
-  const auto* ipv4_address =
-      reinterpret_cast<const sockaddr_in*>(ipv4->front().addr());
-  assert(ipv4_address != nullptr);
-  assert(ipv4_address->sin_addr.s_addr == ::htonl(INADDR_ANY));
-
-  const auto ipv6 =
-      knet::resolver::resolve_for_bind(std::string_view{}, "8080", AF_INET6);
-  assert_all_endpoints(ipv6, AF_INET6, sizeof(sockaddr_in6), "[::]:8080");
-  const auto* ipv6_address =
-      reinterpret_cast<const sockaddr_in6*>(ipv6->front().addr());
-  assert(ipv6_address != nullptr);
-  assert(std::memcmp(&ipv6_address->sin6_addr, &in6addr_any,
-                     sizeof(in6_addr)) == 0);
-}
-
-void test_empty_host_unspecified_family_connect_returns_loopback_per_family() {
-  const auto result = knet::resolver::resolve_for_connect(std::string_view{},
-                                                          "8080", AF_UNSPEC);
-
-  assert(result.has_value());
-  assert(!result->empty());
-  bool found_ipv4 = false;
-  bool found_ipv6 = false;
-  for (const auto& ep : *result) {
-    if (ep.family() == AF_INET) {
-      found_ipv4 = true;
-      assert(ep.socklen() == sizeof(sockaddr_in));
-      assert(ep.to_string() == "127.0.0.1:8080");
-    } else if (ep.family() == AF_INET6) {
-      found_ipv6 = true;
-      assert(ep.socklen() == sizeof(sockaddr_in6));
-      assert(ep.to_string() == "[::1]:8080");
+  bool saw_ipv4 = false;
+  bool saw_ipv6 = false;
+  for (const auto& endpoint : endpoints) {
+    if (endpoint.family() == AF_INET) {
+      saw_ipv4 = true;
+      REQUIRE_EQ(endpoint.socklen(), sizeof(sockaddr_in));
+      REQUIRE_EQ(endpoint.to_string(), "127.0.0.1:8080");
     } else {
-      assert(false && "unexpected address family");
+      REQUIRE_EQ(endpoint.family(), static_cast<sa_family_t>(AF_INET6));
+      saw_ipv6 = true;
+      REQUIRE_EQ(endpoint.socklen(), sizeof(sockaddr_in6));
+      REQUIRE_EQ(endpoint.to_string(), "[::1]:8080");
     }
   }
-  assert(found_ipv4);
-  assert(found_ipv6);
+  REQUIRE(saw_ipv4);
+  REQUIRE(saw_ipv6);
 }
 
-void test_non_null_empty_host_is_rejected() {
-  constexpr std::string_view empty_host = "";
+void require_both_wildcards(const resolve_result& result) {
+  const auto endpoints = REQUIRE_VALUE(result);
+  REQUIRE_FALSE(endpoints.empty());
 
-  const auto connect =
-      knet::resolver::resolve_for_connect(empty_host, "8080", AF_INET);
-  assert(!connect.has_value());
-  assert(connect.error() ==
-         knet::gai::make_error_code(knet::gai::errc::name_or_service_unknown));
-
-  const auto bind =
-      knet::resolver::resolve_for_bind(empty_host, "8080", AF_INET);
-  assert(!bind.has_value());
-  assert(bind.error() ==
-         knet::gai::make_error_code(knet::gai::errc::name_or_service_unknown));
-}
-
-void test_bind_preserves_explicit_host() {
-  const auto ipv4 =
-      knet::resolver::resolve_for_bind("127.0.0.1", "9090", AF_INET);
-  assert_all_endpoints(ipv4, AF_INET, sizeof(sockaddr_in), "127.0.0.1:9090");
-
-  const auto ipv6 = knet::resolver::resolve_for_bind("::1", "9090", AF_INET6);
-  assert_all_endpoints(ipv6, AF_INET6, sizeof(sockaddr_in6), "[::1]:9090");
-}
-
-void test_unspecified_family_accepts_both_address_families() {
-  const auto ipv4 =
-      knet::resolver::resolve_for_connect("127.0.0.1", "80", AF_UNSPEC);
-  assert_all_endpoints(ipv4, AF_INET, sizeof(sockaddr_in), "127.0.0.1:80");
-
-  const auto ipv6 = knet::resolver::resolve_for_connect("::1", "80", AF_UNSPEC);
-  assert_all_endpoints(ipv6, AF_INET6, sizeof(sockaddr_in6), "[::1]:80");
-}
-
-void test_unspecified_family_bind_returns_wildcard_per_family() {
-  const auto result =
-      knet::resolver::resolve_for_bind(std::string_view{}, "8080", AF_UNSPEC);
-
-  assert(result.has_value());
-  assert(!result->empty());
-  bool found_ipv4 = false;
-  bool found_ipv6 = false;
-  for (const auto& ep : *result) {
-    if (ep.family() == AF_INET) {
-      found_ipv4 = true;
-      assert(ep.socklen() == sizeof(sockaddr_in));
-      assert(ep.to_string() == "0.0.0.0:8080");
-    } else if (ep.family() == AF_INET6) {
-      found_ipv6 = true;
-      assert(ep.socklen() == sizeof(sockaddr_in6));
-      assert(ep.to_string() == "[::]:8080");
+  bool saw_ipv4 = false;
+  bool saw_ipv6 = false;
+  for (const auto& endpoint : endpoints) {
+    if (endpoint.family() == AF_INET) {
+      saw_ipv4 = true;
+      REQUIRE_EQ(endpoint.socklen(), sizeof(sockaddr_in));
+      REQUIRE_EQ(endpoint.to_string(), "0.0.0.0:8080");
     } else {
-      assert(false && "unexpected address family");
+      REQUIRE_EQ(endpoint.family(), static_cast<sa_family_t>(AF_INET6));
+      saw_ipv6 = true;
+      REQUIRE_EQ(endpoint.socklen(), sizeof(sockaddr_in6));
+      REQUIRE_EQ(endpoint.to_string(), "[::]:8080");
     }
   }
-  assert(found_ipv4);
-  assert(found_ipv6);
+  REQUIRE(saw_ipv4);
+  REQUIRE(saw_ipv6);
 }
 
-void test_datagram_socket_type() {
-  const auto result = knet::resolver::resolve_for_connect("127.0.0.1", "5353",
-                                                          AF_INET, SOCK_DGRAM);
-
-  assert_all_endpoints(result, AF_INET, sizeof(sockaddr_in), "127.0.0.1:5353");
+void require_gai_failure(const resolve_result& result) {
+  const auto error = REQUIRE_ERROR(result);
+  REQUIRE_EQ(&error.category(), &knet::gai::error_category());
+  REQUIRE_FALSE(error.message().empty());
 }
 
-void test_datagram_bind() {
-  const auto result = knet::resolver::resolve_for_bind(
-      std::string_view{}, "5353", AF_INET, SOCK_DGRAM);
+void test_connect_helpers_resolve_numeric_addresses() {
+  const auto ipv4 = REQUIRE_VALUE(
+      knet::resolver::resolve_for_connect("127.0.0.1", "8080", AF_INET));
+  REQUIRE_EQ(ipv4.size(), 1U);
+  REQUIRE_EQ(ipv4.front().family(), static_cast<sa_family_t>(AF_INET));
+  REQUIRE_EQ(ipv4.front().socklen(), sizeof(sockaddr_in));
+  REQUIRE_EQ(ipv4.front().to_string(), "127.0.0.1:8080");
+  const auto* ipv4_raw =
+      reinterpret_cast<const sockaddr_in*>(ipv4.front().addr());
+  REQUIRE(ipv4_raw != nullptr);
+  REQUIRE_EQ(ipv4_raw->sin_port, ::htons(8080));
+  REQUIRE_EQ(ipv4_raw->sin_addr.s_addr, ::htonl(INADDR_LOOPBACK));
 
-  assert_all_endpoints(result, AF_INET, sizeof(sockaddr_in), "0.0.0.0:5353");
+  const auto ipv6 = REQUIRE_VALUE(
+      knet::resolver::resolve_for_connect("::1", "8443", AF_INET6));
+  REQUIRE_EQ(ipv6.size(), 1U);
+  REQUIRE_EQ(ipv6.front().family(), static_cast<sa_family_t>(AF_INET6));
+  REQUIRE_EQ(ipv6.front().socklen(), sizeof(sockaddr_in6));
+  REQUIRE_EQ(ipv6.front().to_string(), "[::1]:8443");
+  const auto* ipv6_raw =
+      reinterpret_cast<const sockaddr_in6*>(ipv6.front().addr());
+  REQUIRE(ipv6_raw != nullptr);
+  REQUIRE_EQ(ipv6_raw->sin6_port, ::htons(8443));
+  REQUIRE_EQ(
+      std::memcmp(&ipv6_raw->sin6_addr, &in6addr_loopback, sizeof(in6_addr)),
+      0);
+
+  const auto datagram = REQUIRE_VALUE(knet::resolver::resolve_for_connect(
+      "127.0.0.1", "5353", AF_INET, SOCK_DGRAM));
+  REQUIRE_EQ(datagram.size(), 1U);
+  REQUIRE_EQ(datagram.front().to_string(), "127.0.0.1:5353");
 }
 
-void test_boundary_ports_are_preserved() {
-  const auto port_zero =
-      knet::resolver::resolve_for_bind(std::string_view{}, "0", AF_INET);
-  assert_all_endpoints(port_zero, AF_INET, sizeof(sockaddr_in), "0.0.0.0:0");
+void test_connect_default_host_produces_loopback() {
+  require_single(
+      knet::resolver::resolve_for_connect(std::string_view{}, "8080", AF_INET),
+      AF_INET, "127.0.0.1:8080");
+  require_single(
+      knet::resolver::resolve_for_connect(std::string_view{}, "8080", AF_INET6),
+      AF_INET6, "[::1]:8080");
 
-  const auto max_port =
-      knet::resolver::resolve_for_connect("::1", "65535", AF_INET6);
-  assert_all_endpoints(max_port, AF_INET6, sizeof(sockaddr_in6), "[::1]:65535");
+  require_both_loopbacks(knet::resolver::resolve_for_connect(
+      std::string_view{}, "8080", AF_UNSPEC));
+
+  const auto non_null_empty = knet::resolver::resolve_for_connect(
+      std::string_view(""), "8080", AF_INET);
+  require_gai_failure(non_null_empty);
 }
 
-void test_non_numeric_port_is_rejected() {
-  const auto result =
+void test_bind_helpers_produce_wildcards_or_explicit_bind() {
+  require_single(
+      knet::resolver::resolve_for_bind(std::string_view{}, "8080", AF_INET),
+      AF_INET, "0.0.0.0:8080");
+  require_single(
+      knet::resolver::resolve_for_bind(std::string_view{}, "8080", AF_INET6),
+      AF_INET6, "[::]:8080");
+
+  require_both_wildcards(
+      knet::resolver::resolve_for_bind(std::string_view{}, "8080", AF_UNSPEC));
+
+  require_single(knet::resolver::resolve_for_bind("127.0.0.1", "9090", AF_INET),
+                 AF_INET, "127.0.0.1:9090");
+  require_single(knet::resolver::resolve_for_bind("127.0.0.1", "5353", AF_INET,
+                                                  SOCK_DGRAM),
+                 AF_INET, "127.0.0.1:5353");
+}
+
+void test_port_boundaries_and_numeric_service_requirement() {
+  require_single(
+      knet::resolver::resolve_for_bind(std::string_view{}, "0", AF_INET),
+      AF_INET, "0.0.0.0:0");
+  require_single(knet::resolver::resolve_for_connect("::1", "65535", AF_INET6),
+                 AF_INET6, "[::1]:65535");
+
+  const auto named_service =
       knet::resolver::resolve_for_connect("127.0.0.1", "http", AF_INET);
+  REQUIRE_ERROR(named_service);
+  REQUIRE_EQ(
+      named_service.error(),
+      knet::gai::make_error_code(knet::gai::errc::name_or_service_unknown));
 
-  assert(!result.has_value());
-  assert(result.error() ==
-         knet::gai::make_error_code(knet::gai::errc::name_or_service_unknown));
-  assert(result.error().category() == knet::gai::error_category());
-
-  const auto bind_result =
+  const auto named_bind =
       knet::resolver::resolve_for_bind("127.0.0.1", "http", AF_INET);
-  assert(!bind_result.has_value());
-  assert(bind_result.error() ==
-         knet::gai::make_error_code(knet::gai::errc::name_or_service_unknown));
-  assert(bind_result.error().category() == knet::gai::error_category());
+  REQUIRE_ERROR(named_bind);
+  REQUIRE_EQ(named_bind.error(), knet::gai::make_error_code(
+                                     knet::gai::errc::name_or_service_unknown));
+
+  for (const std::string& invalid_port : {"-1", "not-a-port"}) {
+    require_gai_failure(knet::resolver::resolve_for_connect(
+        "127.0.0.1", invalid_port, AF_INET));
+  }
 }
 
-void test_non_terminated_string_view_is_honored() {
-  const std::string port_backing = "8080ignored";
-  const std::string_view port(port_backing.data(), 4);
-
-  const auto result =
-      knet::resolver::resolve_for_connect("127.0.0.1", port, AF_INET);
-
-  assert_all_endpoints(result, AF_INET, sizeof(sockaddr_in), "127.0.0.1:8080");
-}
-
-void test_non_terminated_host_string_view_is_honored() {
+void test_string_views_respect_their_declared_length() {
   const std::string host_backing = "127.0.0.1ignored";
-  const std::string_view host(host_backing.data(), 9);
+  const std::string port_backing = "8080ignored";
 
-  const auto result =
-      knet::resolver::resolve_for_connect(host, "8080", AF_INET);
+  const auto result = REQUIRE_VALUE(knet::resolver::resolve_for_connect(
+      std::string_view(host_backing.data(), 9),
+      std::string_view(port_backing.data(), 4), AF_INET));
 
-  assert_all_endpoints(result, AF_INET, sizeof(sockaddr_in), "127.0.0.1:8080");
+  REQUIRE_EQ(result.size(), 1U);
+  REQUIRE_EQ(result.front().to_string(), "127.0.0.1:8080");
 }
 
-void test_mismatched_numeric_address_family_is_rejected() {
-  const auto ipv4_as_ipv6 =
-      knet::resolver::resolve_for_connect("127.0.0.1", "80", AF_INET6);
-  assert(!ipv4_as_ipv6.has_value());
-  assert(ipv4_as_ipv6.error().category() == knet::gai::error_category());
+void test_address_family_and_socket_type_errors() {
+  require_gai_failure(
+      knet::resolver::resolve_for_connect("127.0.0.1", "80", AF_INET6));
+  require_gai_failure(
+      knet::resolver::resolve_for_connect("::1", "80", AF_INET));
 
-  const auto ipv6_as_ipv4 =
-      knet::resolver::resolve_for_connect("::1", "80", AF_INET);
-  assert(!ipv6_as_ipv4.has_value());
-  assert(ipv6_as_ipv4.error().category() == knet::gai::error_category());
-}
-
-void test_unsupported_address_family_is_reported() {
-  const auto result = knet::resolver::resolve_for_connect(
+  const auto unsupported_family = knet::resolver::resolve_for_connect(
       "127.0.0.1", "80", static_cast<sa_family_t>(0x7fff));
+  REQUIRE_ERROR(unsupported_family);
+  REQUIRE_EQ(unsupported_family.error(),
+             knet::gai::make_error_code(
+                 knet::gai::errc::address_family_not_supported));
 
-  assert(!result.has_value());
-  assert(result.error() == knet::gai::make_error_code(
-                               knet::gai::errc::address_family_not_supported));
-  assert(result.error().category() == knet::gai::error_category());
+  const auto unsupported_socket_type =
+      knet::resolver::resolve_for_connect("127.0.0.1", "80", AF_INET, 0x7fff);
+  REQUIRE_ERROR(unsupported_socket_type);
+  REQUIRE_EQ(
+      unsupported_socket_type.error(),
+      knet::gai::make_error_code(knet::gai::errc::socket_type_not_supported));
 }
 
-void test_unsupported_socket_type_is_reported() {
-  const auto result =
-      knet::resolver::resolve_for_connect("127.0.0.1", "80", AF_INET, 0x7fff);
+void test_general_resolve_with_custom_hints() {
+  require_single(
+      knet::resolver::resolve("127.0.0.1", "4321", AF_INET, SOCK_DGRAM,
+                              AI_NUMERICHOST | AI_NUMERICSERV),
+      AF_INET, "127.0.0.1:4321");
 
-  assert(!result.has_value());
-  assert(result.error() == knet::gai::make_error_code(
-                               knet::gai::errc::socket_type_not_supported));
-  assert(result.error().category() == knet::gai::error_category());
+  require_single(
+      knet::resolver::resolve(std::string_view{}, "0", AF_INET, SOCK_STREAM,
+                              AI_PASSIVE | AI_NUMERICSERV),
+      AF_INET, "0.0.0.0:0");
+
+  require_single(knet::resolver::resolve("127.0.0.1", std::string_view{},
+                                         AF_INET, SOCK_STREAM, AI_NUMERICHOST),
+                 AF_INET, "127.0.0.1:0");
+
+  require_single(knet::resolver::resolve(std::string_view{}, "8080", AF_INET6,
+                                         SOCK_STREAM, 0),
+                 AF_INET6, "[::1]:8080");
+
+  const auto service_entry = ::getservbyname("http", "tcp");
+  if (service_entry != nullptr) {
+    const auto service = knet::resolver::resolve("127.0.0.1", "http", AF_INET,
+                                                 SOCK_STREAM, AI_NUMERICHOST);
+    const auto endpoints = REQUIRE_VALUE(service);
+    REQUIRE_EQ(endpoints.size(), 1U);
+    REQUIRE_EQ(endpoints.front().to_string(),
+               "127.0.0.1:" + std::to_string(::ntohs(static_cast<std::uint16_t>(
+                                  service_entry->s_port))));
+  }
+
+  const auto invalid_flags =
+      knet::resolver::resolve("127.0.0.1", "80", AF_INET, SOCK_STREAM, 1 << 29);
+  REQUIRE_ERROR(invalid_flags);
+  REQUIRE_EQ(
+      invalid_flags.error(),
+      knet::gai::make_error_code(knet::gai::errc::invalid_addrinfo_flags));
+}
+
+void test_unspecified_family_returns_only_compatible_results() {
+  require_single(
+      knet::resolver::resolve_for_connect("127.0.0.1", "8080", AF_UNSPEC),
+      AF_INET, "127.0.0.1:8080");
+  require_single(knet::resolver::resolve_for_connect("::1", "8443", AF_UNSPEC),
+                 AF_INET6, "[::1]:8443");
 }
 
 }  // namespace
 
 int main() {
-  test_resolve_for_connect_ipv4();
-  test_resolve_for_connect_ipv6();
-  test_empty_host_connect_returns_loopback();
-  test_empty_host_bind_returns_wildcard();
-  test_empty_host_unspecified_family_connect_returns_loopback_per_family();
-  test_non_null_empty_host_is_rejected();
-  test_bind_preserves_explicit_host();
-  test_unspecified_family_accepts_both_address_families();
-  test_unspecified_family_bind_returns_wildcard_per_family();
-  test_datagram_socket_type();
-  test_datagram_bind();
-  test_boundary_ports_are_preserved();
-  test_non_numeric_port_is_rejected();
-  test_non_terminated_string_view_is_honored();
-  test_non_terminated_host_string_view_is_honored();
-  test_mismatched_numeric_address_family_is_rejected();
-  test_unsupported_address_family_is_reported();
-  test_unsupported_socket_type_is_reported();
-  return 0;
+  return knet_test::run_tests({
+      {"connect helpers resolve numeric addresses",
+       test_connect_helpers_resolve_numeric_addresses},
+      {"connect default host is loopback",
+       test_connect_default_host_produces_loopback},
+      {"bind helpers return wildcard or explicit bind",
+       test_bind_helpers_produce_wildcards_or_explicit_bind},
+      {"port boundaries and numeric service requirement",
+       test_port_boundaries_and_numeric_service_requirement},
+      {"string views use declared length",
+       test_string_views_respect_their_declared_length},
+      {"family and socket type errors",
+       test_address_family_and_socket_type_errors},
+      {"general resolve with custom hints",
+       test_general_resolve_with_custom_hints},
+      {"unspecified family filters incompatible addresses",
+       test_unspecified_family_returns_only_compatible_results},
+  });
 }

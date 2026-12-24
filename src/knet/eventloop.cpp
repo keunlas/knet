@@ -23,11 +23,11 @@ namespace knet {
 
 namespace {
 
-using timer_duration = timer_clock::duration;
+using timer_duration = eventloop::timer_clock::duration;
 
-bool checked_add_duration(timer_clock::time_point base,
+bool checked_add_duration(eventloop::timer_clock::time_point base,
                           std::chrono::nanoseconds delta,
-                          timer_clock::time_point& result) noexcept {
+                          eventloop::timer_clock::time_point& result) noexcept {
   if (delta < std::chrono::nanoseconds::zero()) return false;
 
   const auto step = std::chrono::ceil<timer_duration>(delta);
@@ -43,10 +43,10 @@ bool checked_add_duration(timer_clock::time_point base,
   return true;
 }
 
-bool checked_skip_missed(timer_clock::time_point next,
-                         timer_clock::time_point now,
+bool checked_skip_missed(eventloop::timer_clock::time_point next,
+                         eventloop::timer_clock::time_point now,
                          std::chrono::nanoseconds interval,
-                         timer_clock::time_point& result) noexcept {
+                         eventloop::timer_clock::time_point& result) noexcept {
   if (interval <= std::chrono::nanoseconds::zero()) return false;
   if (next > now) {
     result = next;
@@ -75,7 +75,8 @@ bool checked_skip_missed(timer_clock::time_point next,
   const auto skip_ticks = missed * step_ticks;
   if (next_ticks > max_ticks - skip_ticks) return false;
 
-  result = timer_clock::time_point(timer_duration(next_ticks + skip_ticks));
+  result = eventloop::timer_clock::time_point(
+      timer_duration(next_ticks + skip_ticks));
   return true;
 }
 
@@ -197,7 +198,7 @@ void eventloop::post(std::function<void()> cb) {
   wakeup();
 }
 
-request_id eventloop::submit(prepare_fn prep, complete_fn complete) {
+eventloop::request_id eventloop::submit(prepare_fn prep, complete_fn complete) {
   owner_thread_require("eventloop::submit called from non-owner thread");
   if (cleaning_up_) {
     throw std::system_error(std::make_error_code(std::errc::operation_canceled),
@@ -230,8 +231,8 @@ void eventloop::cancel(request_id id) {
   ++pending_internal_cancels_;
 }
 
-timer_id eventloop::run_at(timer_clock::time_point deadline,
-                           std::function<void()> cb) {
+eventloop::timer_id eventloop::run_at(
+    eventloop::timer_clock::time_point deadline, std::function<void()> cb) {
   owner_thread_require("eventloop::run_at called from non-owner thread");
   if (cleaning_up_) {
     throw std::system_error(std::make_error_code(std::errc::operation_canceled),
@@ -241,8 +242,8 @@ timer_id eventloop::run_at(timer_clock::time_point deadline,
                         std::move(cb));
 }
 
-timer_id eventloop::run_after(std::chrono::nanoseconds delay,
-                              std::function<void()> cb) {
+eventloop::timer_id eventloop::run_after(std::chrono::nanoseconds delay,
+                                         std::function<void()> cb) {
   owner_thread_require("eventloop::run_after called from non-owner thread");
   if (cleaning_up_) {
     throw std::system_error(std::make_error_code(std::errc::operation_canceled),
@@ -262,8 +263,8 @@ timer_id eventloop::run_after(std::chrono::nanoseconds delay,
                         std::move(cb));
 }
 
-timer_id eventloop::run_every(std::chrono::nanoseconds interval,
-                              std::function<void()> cb) {
+eventloop::timer_id eventloop::run_every(std::chrono::nanoseconds interval,
+                                         std::function<void()> cb) {
   owner_thread_require("eventloop::run_every called from non-owner thread");
   if (cleaning_up_) {
     throw std::system_error(std::make_error_code(std::errc::operation_canceled),
@@ -375,9 +376,9 @@ void eventloop::arm_wakeup() {
   });
 }
 
-timer_id eventloop::schedule_timer(timer_clock::time_point deadline,
-                                   std::chrono::nanoseconds interval,
-                                   std::function<void()> cb) {
+eventloop::timer_id eventloop::schedule_timer(timer_clock::time_point deadline,
+                                              std::chrono::nanoseconds interval,
+                                              std::function<void()> cb) {
   owner_thread_assert();
 
   auto entry = std::make_shared<timer_entry>();
@@ -518,6 +519,7 @@ std::exception_ptr eventloop::conduct_uring_cqe(std::exception_ptr exception) {
     if (cqe->flags & IORING_CQE_F_SKIP) continue;
 
     const request_id id = ::io_uring_cqe_get_data64(cqe);
+    if (id == kInvalidRequestId) continue;
     if (id == kCancelRequestId) {
       if (pending_internal_cancels_ > 0) --pending_internal_cancels_;
       continue;
@@ -614,6 +616,22 @@ std::exception_ptr eventloop::clean_uring_pending_io(
   }
 
   cleaning_up_ = false;
+
+  // Cleanup cancels the wakeup read and may consume the eventfd signal for
+  // callbacks queued before run() exited. Re-signal them for the next run().
+  bool has_pending_callbacks = false;
+  {
+    std::lock_guard<std::mutex> guard(pendings_mutex_);
+    has_pending_callbacks = !pendings_.empty();
+  }
+  if (has_pending_callbacks) {
+    try {
+      wakeup();
+    } catch (...) {
+      if (!exception) exception = std::current_exception();
+    }
+  }
+
   return exception;
 }
 
@@ -622,7 +640,7 @@ bool eventloop::has_uring_pending_io() const {
          ::io_uring_sq_ready(&ring_) > 0;
 }
 
-request_id eventloop::next_request_id() {
+eventloop::request_id eventloop::next_request_id() {
   if (next_request_id_ < 1000) {
     throw std::runtime_error("eventloop request id exhausted");
   }

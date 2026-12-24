@@ -16,24 +16,6 @@
 
 namespace knet {
 
-using request_id = std::uint64_t;
-using prepare_fn = std::function<void(io_uring_sqe*)>;
-using complete_fn = std::function<void(int res, unsigned flags)>;
-
-using timer_clock = std::chrono::steady_clock;
-struct timer_entry {
-  std::chrono::nanoseconds interval{0};  // 0 for One-Shot
-  std::function<void()> callback;
-};
-using timer_id = std::weak_ptr<timer_entry>;
-using timer_key = std::pair<timer_clock::time_point, timer_id>;
-struct timer_key_less {
-  bool operator()(const timer_key& lhs, const timer_key& rhs) const noexcept {
-    if (lhs.first != rhs.first) return lhs.first < rhs.first;
-    return std::owner_less<timer_id>{}(lhs.second, rhs.second);
-  }
-};
-
 /**
  * @brief Single-threaded io_uring event loop with cross-thread task queueing.
  *
@@ -55,6 +37,25 @@ struct timer_key_less {
  * from `run()`. A loop may be run again after `run()` returns.
  */
 class eventloop {
+ public:
+  using request_id = std::uint64_t;
+  using prepare_fn = std::function<void(io_uring_sqe*)>;
+  using complete_fn = std::function<void(int res, unsigned flags)>;
+
+  using timer_clock = std::chrono::steady_clock;
+  struct timer_entry {
+    std::chrono::nanoseconds interval{0};  // 0 for One-Shot
+    std::function<void()> callback;
+  };
+  using timer_id = std::weak_ptr<timer_entry>;
+  using timer_key = std::pair<timer_clock::time_point, timer_id>;
+  struct timer_key_less {
+    bool operator()(const timer_key& lhs, const timer_key& rhs) const noexcept {
+      if (lhs.first != rhs.first) return lhs.first < rhs.first;
+      return std::owner_less<timer_id>{}(lhs.second, rhs.second);
+    }
+  };
+
  public:
   /**
    * @brief Construct an event loop bound to the current thread.
@@ -350,6 +351,7 @@ class eventloop {
 
   // IDs [0, 999] are reserved for internal operations.
   request_id next_request_id_{1000};
+  static constexpr request_id kInvalidRequestId{999};
   std::unordered_map<request_id, complete_fn> completions_{};
 
   // cancel and clean
