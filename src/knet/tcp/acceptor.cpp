@@ -103,32 +103,15 @@ void acceptor::prepare_accept(io_uring_sqe* sqe, int fd) {
 void acceptor::handle_accept(std::uint64_t generation, int res,
                              unsigned flags) {
   if (generation != accept_generation_) {
-    if (res >= 0) {
-      ::close(res);
-    }
+    if (res >= 0) ::close(res);
     return;
   }
 
   const bool more = (flags & IORING_CQE_F_MORE) != 0;
-  if (!more) {
-    accept_request_id_ = 0;
-  }
+  if (!more) accept_request_id_ = 0;
 
   if (res < 0) {
-    const int error_number = -res;
-    if (error_number == ECANCELED) {
-      return;
-    }
-
-    if (error_number == EINTR || error_number == EAGAIN ||
-        error_number == ECONNABORTED) {
-      if (!more) arm_accept();
-      return;
-    }
-
-    accepting_.store(false, std::memory_order_release);
-    const std::error_code ec(error_number, std::generic_category());
-    std::println(std::cerr, "knet error - accept failed: {}", ec.message());
+    handle_error(-res, more);
     return;
   }
 
@@ -137,8 +120,25 @@ void acceptor::handle_accept(std::uint64_t generation, int res,
     new_connection_(std::move(conn_socket));
   }
 
-  if (!more) {
-    arm_accept();
+  if (!more) arm_accept();
+}
+
+void acceptor::handle_error(const int errnum, const bool more) {
+  switch (errnum) {
+    case ECANCELED:
+      // do nothing
+      break;
+    case EINTR:
+    case EAGAIN:
+    case ECONNABORTED:
+      if (!more) arm_accept();
+      break;
+
+    default:
+      accepting_.store(false, std::memory_order_release);
+      const std::error_code ec(errnum, std::generic_category());
+      std::println(std::cerr, "knet error - accept failed: {}", ec.message());
+      break;
   }
 }
 

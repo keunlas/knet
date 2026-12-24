@@ -74,6 +74,7 @@ class acceptor : public std::enable_shared_from_this<acceptor> {
   void arm_accept();
   static void prepare_accept(io_uring_sqe* sqe, int fd);
   void handle_accept(std::uint64_t generation, int res, unsigned flags);
+  void handle_error(const int errnum, const bool more);
 
   eventloop& loop_;
   endpoint endpoint_;
